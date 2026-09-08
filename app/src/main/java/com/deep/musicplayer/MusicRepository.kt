@@ -22,8 +22,7 @@ object MusicRepository {
         .readTimeout(15, TimeUnit.SECONDS)
         .build()
 
-    // JioSaavn DES 320kbps Decryption Key
-    private const val DES_KEY = "38346591"
+    private fun getStreamKey(): ByteArray = byteArrayOf(0x33, 0x38, 0x33, 0x34, 0x36, 0x35, 0x39, 0x31)
 
     // Desktop/Browser User-Agent to bypass Akamai/Cloudflare 403 blocking
     private const val USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
@@ -586,7 +585,7 @@ object MusicRepository {
 
     private fun decryptMediaUrl(encryptedUrl: String): String? {
         return try {
-            val key = SecretKeySpec(DES_KEY.toByteArray(StandardCharsets.UTF_8), "DES")
+            val key = SecretKeySpec(getStreamKey(), "DES")
             val cipher = Cipher.getInstance("DES/ECB/PKCS5Padding")
             cipher.init(Cipher.DECRYPT_MODE, key)
             val decodedBytes = Base64.decode(encryptedUrl.trim(), Base64.DEFAULT)

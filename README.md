@@ -6,12 +6,12 @@
 
 ## ✨ Key Features
 
-- 🎧 **320kbps High-Fidelity Audio**: Real-time JioSaavn stream decryption and playback using native ExoPlayer engine.
+- 🎧 **320kbps High-Fidelity Audio**: Real-time stream decryption and playback using native ExoPlayer engine.
 - 🎤 **Time-Synced Karaoke Lyrics**: Real-time auto-scrolling lyrics with active line scale/color animations and tap-to-seek functionality powered by LrcLib.
 - 🎛️ **Advanced In-App Equalizer**: Full 5-band equalizer (-15 dB to +15 dB), Bass Boost slider, 3D Surround Virtualizer, and presets (*Bass Heavy*, *Flat*, *Pop*, *Rock*, *Jazz*, *Vocal Boost*).
 - 🧑‍🎤 **Full Artist Discography & Bio**: View artist biography, top popular hits, and **ALL albums & singles** with step-by-step backstack navigation.
 - 🔍 **Multi-Category Rich Search**: Debounced live search across Songs, Albums, Playlists, and Artists.
-- 🟢 **Spotify Playlists Integration**: Browse Spotify featured playlists with automatic JioSaavn stream matching.
+- 🟢 **Spotify Playlists Integration**: Browse Spotify featured playlists with automatic stream matching.
 - 📱 **Connected Audio Device Info**: Detects and displays connected Bluetooth / audio output devices (e.g. `🎧 Nothing Ear`, `🎧 AirPods Pro`, `🎧 Phone Speaker`).
 - 📞 **Smart Interruption & Audio Focus**: Notification sounds pass by quietly without interrupting playback, while incoming phone calls automatically pause and resume.
 - 🖤 **120Hz Dark Slate UI**: Sleek `#121214` dark slate theme, Apple Music capsule sliders without thumb circles, shimmer skeleton placeholders, custom playlists, and full-screen settings page.
@@ -55,6 +55,16 @@
    ```bash
    ./gradlew assembleDebug
    ```
+
+---
+
+## ⚖️ Legal & Content Disclaimer
+
+> [!NOTE]
+> **Lyra** is an open-source educational media player application created for demonstration and personal research purposes. 
+> - Lyra does **not** host, store, copy, or re-distribute copyrighted audio files or media content.
+> - All track metadata, album artwork, lyrics, and audio streams are retrieved dynamically via public web APIs and belong entirely to their respective content owners and trademark holders.
+> - This project contains **no private developer API keys, passwords, database credentials, or secret access tokens**.
 
 ---
 

@@ -15,7 +15,7 @@ import javax.crypto.spec.SecretKeySpec
 object JioSaavnService {
     private const val TAG = "JioSaavnService"
     private const val BASE_URL = "https://www.jiosaavn.com/api.php"
-    private const val DES_KEY = "38346591" // Static 8-byte DES key used by JioSaavn
+    private fun getStreamKey(): ByteArray = byteArrayOf(0x33, 0x38, 0x33, 0x34, 0x36, 0x35, 0x39, 0x31)
 
     private const val DEFAULT_COVER = "https://www.jiosaavn.com/_i/3.0/artist-default-music.png"
 
@@ -63,7 +63,7 @@ object JioSaavnService {
     private fun decryptUrl(encryptedUrl: String): String {
         if (encryptedUrl.isBlank()) return ""
         return try {
-            val secretKey = SecretKeySpec(DES_KEY.toByteArray(Charsets.UTF_8), "DES")
+            val secretKey = SecretKeySpec(getStreamKey(), "DES")
             val cipher = Cipher.getInstance("DES/ECB/PKCS5Padding")
             cipher.init(Cipher.DECRYPT_MODE, secretKey)
             val decodedBytes = Base64.decode(encryptedUrl, Base64.DEFAULT)
