@@ -1,0 +1,444 @@
+package com.deep.musicplayer
+
+import android.content.ComponentName
+import android.net.Uri
+import android.os.Bundle
+import android.widget.Toast
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
+import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
+import androidx.annotation.OptIn
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Pause
+import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.SkipNext
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.core.content.ContextCompat
+import androidx.media3.common.MediaItem
+import androidx.media3.common.MediaMetadata
+import androidx.media3.common.Player
+import androidx.media3.common.util.UnstableApi
+import androidx.media3.session.MediaController
+import androidx.media3.session.SessionToken
+import coil.compose.AsyncImage
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+
+@OptIn(UnstableApi::class)
+class MainActivity : ComponentActivity() {
+    private var mediaController: MediaController? = null
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        enableEdgeToEdge()
+        LikedSongsManager.init(applicationContext)
+        PlaylistManager.init(applicationContext)
+
+        val sessionToken = SessionToken(this, ComponentName(this, PlaybackService::class.java))
+        val controllerFuture = MediaController.Builder(this, sessionToken).buildAsync()
+
+        setContent {
+            val isDark = isSystemInDarkTheme()
+
+            val colorScheme = if (isDark) {
+                darkColorScheme(
+                    primary = Color(0xFFFA2D48),
+                    onPrimary = Color.White,
+                    primaryContainer = Color(0xFF2C1014),
+                    onPrimaryContainer = Color(0xFFFFD8DC),
+                    background = Color(0xFF121214),
+                    onBackground = Color(0xFFF5F5F7),
+                    surface = Color(0xFF1C1C1E),
+                    onSurface = Color(0xFFFFFFFF),
+                    surfaceVariant = Color(0xFF2C2C2E),
+                    onSurfaceVariant = Color(0xFFA1A1A6)
+                )
+            } else {
+                lightColorScheme(
+                    primary = Color(0xFFFA2D48),
+                    onPrimary = Color.White,
+                    primaryContainer = Color(0xFFFFD8DC),
+                    onPrimaryContainer = Color(0xFF3B000C),
+                    background = Color(0xFFFFFFFF),
+                    onBackground = Color(0xFF1C1C1E),
+                    surface = Color(0xFFF2F2F7),
+                    onSurface = Color(0xFF000000),
+                    surfaceVariant = Color(0xFFE5E5EA),
+                    onSurfaceVariant = Color(0xFF6C6C70)
+                )
+            }
+
+            MaterialTheme(colorScheme = colorScheme) {
+                Surface(
+                    modifier = Modifier.fillMaxSize(),
+                    color = MaterialTheme.colorScheme.background
+                ) {
+                    var isControllerReady by remember { mutableStateOf(false) }
+
+                    DisposableEffect(Unit) {
+                        val listener = Runnable {
+                            mediaController = controllerFuture.get()
+                            isControllerReady = true
+                        }
+                        controllerFuture.addListener(listener, ContextCompat.getMainExecutor(this@MainActivity))
+                        onDispose {
+                            MediaController.releaseFuture(controllerFuture)
+                            mediaController = null
+                        }
+                    }
+
+                    val controller = mediaController
+                    if (isControllerReady && controller != null) {
+                        AppleMusicRoot(controller = controller)
+                    } else {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .background(MaterialTheme.colorScheme.background),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Column(
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.Center
+                            ) {
+                                Text(
+                                    text = "Lyra",
+                                    style = MaterialTheme.typography.headlineLarge,
+                                    fontWeight = FontWeight.ExtraBold,
+                                    color = Color.White
+                                )
+                                Spacer(modifier = Modifier.height(16.dp))
+                                LyraWaveformLoading(maxHeight = 36.dp)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+fun AppleMusicRoot(controller: MediaController) {
+    val context = LocalContext.current
+    val coroutineScope = rememberCoroutineScope()
+
+    var currentTab by remember { mutableStateOf<Screen>(Screen.ListenNow) }
+    var selectedAlbum by remember { mutableStateOf<Album?>(null) }
+    var selectedArtist by remember { mutableStateOf<Artist?>(null) }
+    var albumParentArtist by remember { mutableStateOf<Artist?>(null) }
+    var showSettingsScreen by remember { mutableStateOf(false) }
+    var isResolvingStream by remember { mutableStateOf(false) }
+
+    var isPlaying by remember { mutableStateOf(controller.isPlaying) }
+    var currentTrackTitle by remember { mutableStateOf(controller.currentMediaItem?.mediaMetadata?.title?.toString().orEmpty()) }
+    var currentTrackArtist by remember { mutableStateOf(controller.currentMediaItem?.mediaMetadata?.artist?.toString().orEmpty()) }
+    var currentArtworkUri by remember { mutableStateOf(controller.currentMediaItem?.mediaMetadata?.artworkUri?.toString().orEmpty()) }
+    var currentPosition by remember { mutableLongStateOf(0L) }
+    var totalDuration by remember { mutableLongStateOf(0L) }
+    var showPlayerSheet by remember { mutableStateOf(false) }
+
+    // Step-by-step Back gesture handling
+    BackHandler(enabled = showPlayerSheet || showSettingsScreen || selectedArtist != null || selectedAlbum != null || currentTab != Screen.ListenNow) {
+        when {
+            showPlayerSheet -> {
+                showPlayerSheet = false
+            }
+            showSettingsScreen -> {
+                showSettingsScreen = false
+            }
+            selectedAlbum != null -> {
+                selectedAlbum = null
+                if (albumParentArtist != null) {
+                    selectedArtist = albumParentArtist
+                    albumParentArtist = null
+                }
+            }
+            selectedArtist != null -> {
+                selectedArtist = null
+            }
+            currentTab != Screen.ListenNow -> {
+                currentTab = Screen.ListenNow
+            }
+        }
+    }
+
+    fun playTrack(track: Track) {
+        isResolvingStream = true
+        coroutineScope.launch {
+            val streamUrl = MusicRepository.resolveStreamForTrack(track)
+            isResolvingStream = false
+            if (!streamUrl.isNullOrEmpty()) {
+                val mediaItem = MediaItem.Builder()
+                    .setUri(Uri.parse(streamUrl))
+                    .setMediaMetadata(
+                        MediaMetadata.Builder()
+                            .setTitle(track.title)
+                            .setArtist(track.artist)
+                            .setArtworkUri(Uri.parse(track.thumbnailUrl))
+                            .build()
+                    ).build()
+                controller.setMediaItem(mediaItem)
+                controller.prepare()
+                controller.play()
+            } else {
+                Toast.makeText(context, "Stream resolution failed", Toast.LENGTH_SHORT).show()
+                val next = QueueManager.moveToNext()
+                if (next != null) playTrack(next)
+            }
+        }
+    }
+
+    DisposableEffect(controller) {
+        val listener = object : Player.Listener {
+            override fun onIsPlayingChanged(playing: Boolean) {
+                isPlaying = playing
+            }
+            override fun onPlaybackStateChanged(state: Int) {
+                if (state == Player.STATE_READY) {
+                    totalDuration = controller.duration.coerceAtLeast(0L)
+                } else if (state == Player.STATE_ENDED) {
+                    val next = QueueManager.moveToNext()
+                    if (next != null) playTrack(next)
+                }
+            }
+            override fun onMediaMetadataChanged(metadata: MediaMetadata) {
+                currentTrackTitle = metadata.title?.toString().orEmpty()
+                currentTrackArtist = metadata.artist?.toString().orEmpty()
+                currentArtworkUri = metadata.artworkUri?.toString().orEmpty()
+                totalDuration = controller.duration.coerceAtLeast(0L)
+            }
+        }
+        controller.addListener(listener)
+        onDispose { controller.removeListener(listener) }
+    }
+
+    LaunchedEffect(isPlaying) {
+        while (isPlaying) {
+            currentPosition = controller.currentPosition.coerceAtLeast(0L)
+            totalDuration = controller.duration.coerceAtLeast(0L)
+            delay(400)
+        }
+    }
+
+    Box(modifier = Modifier.fillMaxSize()) {
+        Scaffold(
+            bottomBar = {
+                Column {
+                    if (currentTrackTitle.isNotBlank() || isResolvingStream) {
+                        Surface(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 12.dp, vertical = 6.dp)
+                                .clip(RoundedCornerShape(14.dp))
+                                .clickable { showPlayerSheet = true },
+                            color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.95f),
+                            tonalElevation = 8.dp,
+                            shadowElevation = 10.dp
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(8.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                AsyncImage(
+                                    model = currentArtworkUri,
+                                    contentDescription = currentTrackTitle,
+                                    contentScale = ContentScale.Crop,
+                                    modifier = Modifier
+                                        .size(48.dp)
+                                        .clip(RoundedCornerShape(8.dp))
+                                )
+                                Spacer(modifier = Modifier.width(10.dp))
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = if (isResolvingStream) "Loading audio..." else currentTrackTitle,
+                                        style = MaterialTheme.typography.titleMedium,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    Text(
+                                        text = currentTrackArtist.ifBlank { "Unknown Artist" },
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                                IconButton(onClick = { if (isPlaying) controller.pause() else controller.play() }) {
+                                    Icon(
+                                        imageVector = if (isPlaying) Icons.Default.Pause else Icons.Default.PlayArrow,
+                                        contentDescription = "Toggle"
+                                    )
+                                }
+                                IconButton(
+                                    onClick = { val next = QueueManager.moveToNext(); if (next != null) playTrack(next) },
+                                    enabled = QueueManager.hasNext()
+                                ) {
+                                    Icon(Icons.Default.SkipNext, contentDescription = "Next")
+                                }
+                            }
+                        }
+                    }
+
+                    AnimatedVisibility(
+                        visible = !showSettingsScreen,
+                        enter = slideInVertically(initialOffsetY = { it }, animationSpec = tween(350)),
+                        exit = slideOutVertically(targetOffsetY = { it }, animationSpec = tween(350))
+                    ) {
+                        NavigationBar(
+                            containerColor = Color(0xFF0A0A0C),
+                            tonalElevation = 8.dp
+                        ) {
+                            val tabs = listOf(Screen.ListenNow, Screen.Search, Screen.Library)
+                            tabs.forEach { screen ->
+                                NavigationBarItem(
+                                    icon = { Icon(screen.icon, contentDescription = screen.title) },
+                                    label = { Text(screen.title) },
+                                    selected = currentTab == screen,
+                                    colors = NavigationBarItemDefaults.colors(
+                                        selectedIconColor = MaterialTheme.colorScheme.primary,
+                                        selectedTextColor = MaterialTheme.colorScheme.primary,
+                                        indicatorColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.15f),
+                                        unselectedIconColor = Color.White.copy(alpha = 0.6f),
+                                        unselectedTextColor = Color.White.copy(alpha = 0.6f)
+                                    ),
+                                    onClick = {
+                                        currentTab = screen
+                                        selectedAlbum = null
+                                        selectedArtist = null
+                                    }
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        ) { innerPadding ->
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(innerPadding)
+            ) {
+                when {
+                    showSettingsScreen -> {
+                        SettingsScreen(
+                            onBack = { showSettingsScreen = false }
+                        )
+                    }
+                    selectedArtist != null -> {
+                        ArtistDetailScreen(
+                            artist = selectedArtist!!,
+                            onBack = { selectedArtist = null },
+                            onTrackSelected = { tracks: List<Track>, selectedIndex: Int ->
+                                QueueManager.setQueue(tracks, selectedIndex)
+                                playTrack(tracks[selectedIndex])
+                            },
+                            onAlbumSelected = { album: Album ->
+                                albumParentArtist = selectedArtist
+                                selectedAlbum = album
+                                selectedArtist = null
+                            }
+                        )
+                    }
+                    selectedAlbum != null -> {
+                        AlbumDetailScreen(
+                            album = selectedAlbum!!,
+                            onBack = {
+                                selectedAlbum = null
+                                if (albumParentArtist != null) {
+                                    selectedArtist = albumParentArtist
+                                    albumParentArtist = null
+                                }
+                            },
+                            onTrackSelected = { tracks: List<Track>, selectedIndex: Int ->
+                                QueueManager.setQueue(tracks, selectedIndex)
+                                playTrack(tracks[selectedIndex])
+                            }
+                        )
+                    }
+                    currentTab == Screen.ListenNow -> {
+                        AppleMusicHomeScreen(
+                            onTrackSelected = { tracks: List<Track>, selectedIndex: Int ->
+                                QueueManager.setQueue(tracks, selectedIndex)
+                                playTrack(tracks[selectedIndex])
+                            },
+                            onAlbumSelected = { album: Album -> selectedAlbum = album },
+                            onArtistSelected = { artist: Artist -> selectedArtist = artist },
+                            onOpenSettings = { showSettingsScreen = true }
+                        )
+                    }
+                    currentTab == Screen.Search -> {
+                        SearchTabScreen(
+                            onTrackSelected = { tracks: List<Track>, selectedIndex: Int ->
+                                QueueManager.setQueue(tracks, selectedIndex)
+                                playTrack(tracks[selectedIndex])
+                            },
+                            onAlbumSelected = { album: Album ->
+                                selectedAlbum = album
+                            }
+                        )
+                    }
+                    currentTab == Screen.Library -> {
+                        LibraryTabScreen(
+                            onTrackSelected = { tracks: List<Track>, selectedIndex: Int ->
+                                QueueManager.setQueue(tracks, selectedIndex)
+                                playTrack(tracks[selectedIndex])
+                            }
+                        )
+                    }
+                }
+            }
+        }
+
+        AnimatedVisibility(
+            visible = showPlayerSheet,
+            enter = slideInVertically(initialOffsetY = { it }, animationSpec = tween(350)),
+            exit = slideOutVertically(targetOffsetY = { it }, animationSpec = tween(300))
+        ) {
+            AppleMusicPlayerSheet(
+                track = QueueManager.currentTrack,
+                isPlaying = isPlaying,
+                currentPositionMs = currentPosition,
+                durationMs = totalDuration,
+                hasPrevious = QueueManager.hasPrevious(),
+                hasNext = QueueManager.hasNext(),
+                onClose = { showPlayerSheet = false },
+                onPlayPause = { if (isPlaying) controller.pause() else controller.play() },
+                onPrevious = { val prev = QueueManager.moveToPrevious(); if (prev != null) playTrack(prev) },
+                onNext = { val next = QueueManager.moveToNext(); if (next != null) playTrack(next) },
+                onSeekTo = { pos: Long ->
+                    controller.seekTo(pos)
+                    currentPosition = pos
+                },
+                onTrackSelectFromQueue = { index: Int ->
+                    QueueManager.setQueue(QueueManager.currentQueue, index)
+                    QueueManager.currentTrack?.let { playTrack(it) }
+                }
+            )
+        }
+    }
+}
