@@ -13,3 +13,4 @@ local.properties
 *.ap_
 *.apk
 *.aab
+!release/*.apk

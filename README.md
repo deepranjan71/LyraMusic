@@ -4,6 +4,12 @@
 
 ---
 
+## 📲 Direct Download
+Download the signed production APK directly to any Android 11+ phone:
+👉 **[Download Lyra v2.0.0 Release APK](https://github.com/deepranjan71/Lyra-Music-Player/raw/main/release/Lyra-v2.0.0-release.apk)**
+
+---
+
 ## ✨ Key Features
 
 - 🎧 **320kbps High-Fidelity Audio**: Real-time stream decryption and playback using native ExoPlayer engine.
