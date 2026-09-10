@@ -3,6 +3,8 @@ package com.deep.musicplayer
 import android.util.Base64
 import android.util.Log
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -116,72 +118,95 @@ object MusicRepository {
         fetchTracksFromApi(url, "results")
     }
 
-    // 3b. Rich Multi-Category Search (Tracks + Albums + Playlists)
-    suspend fun searchRich(query: String): RichSearchResult = withContext(Dispatchers.IO) {
-        if (query.isBlank()) return@withContext RichSearchResult()
+    // 3b. Ultra-Fast Parallel Multi-Category Search (Tracks + Albums + Playlists)
+    suspend fun searchRich(query: String): RichSearchResult = coroutineScope {
+        if (query.isBlank()) return@coroutineScope RichSearchResult()
         val encodedQuery = URLEncoder.encode(query.trim(), StandardCharsets.UTF_8.toString())
 
         val tracksUrl = "https://www.jiosaavn.com/api.php?__call=search.getResults&_format=json&_marker=0&api_version=4&p=1&n=20&q=$encodedQuery&ctx=android"
-        val tracks = fetchTracksFromApi(tracksUrl, "results")
-
         val albumsUrl = "https://www.jiosaavn.com/api.php?__call=search.getAlbumResults&_format=json&_marker=0&api_version=4&p=1&n=10&q=$encodedQuery&ctx=android"
-        val albums = fetchAlbumsFromApi(albumsUrl)
-
         val playlistsUrl = "https://www.jiosaavn.com/api.php?__call=search.getPlaylistResults&_format=json&_marker=0&api_version=4&p=1&n=10&q=$encodedQuery&ctx=android"
-        val playlists = fetchAlbumsFromApi(playlistsUrl)
+
+        val tracksDeferred = async(Dispatchers.IO) { fetchTracksFromApi(tracksUrl, "results") }
+        val albumsDeferred = async(Dispatchers.IO) { fetchAlbumsFromApi(albumsUrl) }
+        val playlistsDeferred = async(Dispatchers.IO) { fetchAlbumsFromApi(playlistsUrl) }
+
+        val tracks = tracksDeferred.await()
+        val albums = albumsDeferred.await()
+        val playlists = playlistsDeferred.await()
 
         RichSearchResult(tracks, albums, playlists)
     }
 
     // 3c. Get Full Artist Catalog (Top Songs + ALL Albums & Singles + Biography)
-    suspend fun getArtistCatalog(artistName: String): ArtistCatalog = withContext(Dispatchers.IO) {
-        if (artistName.isBlank()) return@withContext ArtistCatalog()
+    suspend fun getArtistCatalog(artistName: String): ArtistCatalog = coroutineScope {
+        if (artistName.isBlank()) return@coroutineScope ArtistCatalog()
         val encoded = URLEncoder.encode(artistName.trim(), StandardCharsets.UTF_8.toString())
 
-        val topSongs = mutableListOf<Track>()
-        val albums = mutableListOf<Album>()
+        val searchArtistUrl = "https://www.jiosaavn.com/api.php?__call=search.getArtistResults&_format=json&_marker=0&api_version=4&p=1&n=1&q=$encoded&ctx=android"
+        val albumsSearchUrl = "https://www.jiosaavn.com/api.php?__call=search.getAlbumResults&_format=json&_marker=0&api_version=4&p=1&n=20&q=$encoded&ctx=android"
+
+        val searchArtistDeferred = async(Dispatchers.IO) { fetchArtistInfo(searchArtistUrl) }
+        val albumsDeferred = async(Dispatchers.IO) { fetchAlbumsFromApi(albumsSearchUrl) }
+
+        val (artistId, initialBio) = searchArtistDeferred.await()
+        var bioText = initialBio
+
+        val queryParam = if (artistId.isNotBlank()) "artistId=$artistId" else "artist_name=$encoded"
+        val pageUrl = "https://www.jiosaavn.com/api.php?__call=artist.getArtistPageDetails&_format=json&_marker=0&api_version=4&ctx=android&$queryParam"
+
+        val pageDeferred = async(Dispatchers.IO) { fetchArtistPageDetails(pageUrl, artistName) }
+        val (topSongs, pageAlbums, similarArtists, pageBio) = pageDeferred.await()
+        val searchedAlbums = albumsDeferred.await()
+
+        if (bioText.isBlank()) bioText = pageBio
+
+        val combinedAlbums = (pageAlbums + searchedAlbums).distinctBy { it.id }
+        val finalSongs = if (topSongs.isNotEmpty()) topSongs else search(artistName)
+
+        ArtistCatalog(finalSongs.distinctBy { it.id }, combinedAlbums, similarArtists.distinctBy { it.id }, bioText)
+    }
+
+    private fun fetchArtistInfo(url: String): Pair<String, String> {
+        var artistId = ""
         var bioText = ""
-
         try {
-            // 1. Search for artist ID
-            val searchArtistUrl = "https://www.jiosaavn.com/api.php?__call=search.getArtistResults&_format=json&_marker=0&api_version=4&p=1&n=1&q=$encoded&ctx=android"
-            val req1 = Request.Builder().url(searchArtistUrl).addHeader("User-Agent", USER_AGENT).build()
-            val resp1 = client.newCall(req1).execute()
-            val raw1 = resp1.body?.string().orEmpty()
-            val clean1 = cleanApiResponse(raw1)
-
-            var artistId = ""
-            if (clean1.isNotBlank()) {
-                val json1 = JSONObject(clean1)
-                val results1 = json1.optJSONArray("results")
-                if (results1 != null && results1.length() > 0) {
-                    val firstArtist = results1.getJSONObject(0)
-                    artistId = firstArtist.optString("id").ifBlank { firstArtist.optString("artistid") }
-                    val rawBio = firstArtist.optString("bio").ifBlank { firstArtist.optString("description") }
-                    if (rawBio.isNotBlank()) {
-                        bioText = cleanText(rawBio)
-                    }
+            val req = Request.Builder().url(url).addHeader("User-Agent", USER_AGENT).build()
+            val resp = client.newCall(req).execute()
+            val raw = resp.body?.string().orEmpty()
+            val clean = cleanApiResponse(raw)
+            if (clean.isNotBlank()) {
+                val json = JSONObject(clean)
+                val results = json.optJSONArray("results")
+                if (results != null && results.length() > 0) {
+                    val item = results.getJSONObject(0)
+                    artistId = item.optString("id").ifBlank { item.optString("artistid") }
+                    val rawBio = item.optString("bio").ifBlank { item.optString("description") }
+                    if (rawBio.isNotBlank()) bioText = cleanText(rawBio)
                 }
             }
+        } catch (e: Exception) {
+            Log.e(TAG, "fetchArtistInfo error: ${e.message}")
+        }
+        return Pair(artistId, bioText)
+    }
 
-            // 2. Query artist details page using artistId or artist_name
-            val queryParam = if (artistId.isNotBlank()) "artistId=$artistId" else "artist_name=$encoded"
-            val pageUrl = "https://www.jiosaavn.com/api.php?__call=artist.getArtistPageDetails&_format=json&_marker=0&api_version=4&ctx=android&$queryParam"
-            val req2 = Request.Builder().url(pageUrl).addHeader("User-Agent", USER_AGENT).build()
-            val resp2 = client.newCall(req2).execute()
-            val raw2 = resp2.body?.string().orEmpty()
-            val clean2 = cleanApiResponse(raw2)
+    private fun fetchArtistPageDetails(url: String, artistName: String): Quadruple<List<Track>, List<Album>, List<Artist>, String> {
+        val topSongs = mutableListOf<Track>()
+        val albums = mutableListOf<Album>()
+        val similarArtists = mutableListOf<Artist>()
+        var bioText = ""
+        try {
+            val req = Request.Builder().url(url).addHeader("User-Agent", USER_AGENT).build()
+            val resp = client.newCall(req).execute()
+            val raw = resp.body?.string().orEmpty()
+            val clean = cleanApiResponse(raw)
+            if (clean.isNotBlank()) {
+                val json = JSONObject(clean)
+                val b = json.optString("bio").ifBlank { json.optString("description") }
+                if (b.isNotBlank()) bioText = cleanText(b)
 
-            if (clean2.isNotBlank()) {
-                val json2 = JSONObject(clean2)
-
-                if (bioText.isBlank()) {
-                    val b = json2.optString("bio").ifBlank { json2.optString("description") }
-                    if (b.isNotBlank()) bioText = cleanText(b)
-                }
-
-                // Parse Top Songs
-                val songList = json2.optJSONArray("top_songs") ?: json2.optJSONArray("songs")
+                val songList = json.optJSONArray("top_songs") ?: json.optJSONArray("songs")
                 if (songList != null) {
                     for (i in 0 until songList.length()) {
                         val item = songList.getJSONObject(i)
@@ -195,8 +220,7 @@ object MusicRepository {
                     }
                 }
 
-                // Parse Albums & Singles
-                val albumList = json2.optJSONArray("top_albums") ?: json2.optJSONArray("albums") ?: json2.optJSONArray("singles")
+                val albumList = json.optJSONArray("top_albums") ?: json.optJSONArray("albums") ?: json.optJSONArray("singles")
                 if (albumList != null) {
                     for (i in 0 until albumList.length()) {
                         val item = albumList.getJSONObject(i)
@@ -209,24 +233,41 @@ object MusicRepository {
                         }
                     }
                 }
-            }
 
-            // 3. Supplemental Albums search by artist name to ensure complete discography
-            val searchedAlbums = fetchAlbumsFromApi("https://www.jiosaavn.com/api.php?__call=search.getAlbumResults&_format=json&_marker=0&api_version=4&p=1&n=20&q=$encoded&ctx=android")
-            if (searchedAlbums.isNotEmpty()) {
-                albums.addAll(searchedAlbums)
+                val simList = json.optJSONArray("similar_artists") ?: json.optJSONArray("similarArtists")
+                if (simList != null) {
+                    for (i in 0 until simList.length()) {
+                        val item = simList.getJSONObject(i)
+                        val id = item.optString("id").ifBlank { item.optString("artistid") }
+                        val name = cleanText(item.optString("name").ifBlank { item.optString("title") })
+                        var image = cleanImageUrl(
+                            item.optString("image")
+                                .ifBlank { item.optString("photo") }
+                                .ifBlank { item.optString("imageUrl") }
+                                .ifBlank { item.optString("thumb") }
+                        )
+                        if (image.isBlank()) {
+                            val cleanName = name.replace(" ", "_")
+                            image = "https://c.saavncdn.com/artists/${cleanName}_500x500.jpg"
+                        }
+                        if (id.isNotBlank() && name.isNotBlank()) {
+                            similarArtists.add(Artist(id, name, image))
+                        }
+                    }
+                }
             }
         } catch (e: Exception) {
-            Log.e(TAG, "getArtistCatalog error: ${e.message}")
+            Log.e(TAG, "fetchArtistPageDetails error: ${e.message}")
         }
-
-        if (topSongs.isEmpty()) {
-            topSongs.addAll(search(artistName))
-        }
-
-        val distinctAlbums = albums.distinctBy { it.id }
-        ArtistCatalog(topSongs.distinctBy { it.id }, distinctAlbums, bioText)
+        return Quadruple(topSongs, albums, similarArtists, bioText)
     }
+
+    private data class Quadruple<A, B, C, D>(
+        val first: A,
+        val second: B,
+        val third: C,
+        val fourth: D
+    )
 
     private fun fetchAlbumsFromApi(url: String): List<Album> {
         val request = Request.Builder()
@@ -352,23 +393,51 @@ object MusicRepository {
         JioSaavnService.resolveStreamUrl(songId)
     }
 
-    // Resolve stream with Title + Artist search fallback for external tracks (Spotify / GitHub)
+    // Resolve stream with Hybrid / Selected Audio Source Preference
     suspend fun resolveStreamForTrack(track: Track): String? = withContext(Dispatchers.IO) {
-        // 1. Try direct resolution
+        val mode = SettingsManager.preferredSource
+
+        // Mode 1: YouTube Music Only
+        if (mode == "YouTube Music Only" || track.id.startsWith("yt_")) {
+            if (track.id.startsWith("yt_")) {
+                val ytStream = YouTubeRepository.resolveStream(track.id)
+                if (!ytStream.isNullOrEmpty()) return@withContext ytStream
+            }
+            val query = "${track.title} ${track.artist}".trim()
+            return@withContext YouTubeRepository.searchAndResolve(query)
+        }
+
+        // Mode 2: JioSaavn 320kbps Only
+        if (mode == "JioSaavn 320kbps Only") {
+            var streamUrl = resolveStream(track.id)
+            if (!streamUrl.isNullOrEmpty()) return@withContext streamUrl
+            val query = "${track.title} ${track.artist}".trim()
+            val results = search(query)
+            if (results.isNotEmpty()) {
+                return@withContext resolveStream(results.first().id)
+            }
+            return@withContext null
+        }
+
+        // Mode 3: Auto Hybrid (JioSaavn 320kbps primary + YouTube Music Fallback)
         var streamUrl = resolveStream(track.id)
         if (!streamUrl.isNullOrEmpty()) return@withContext streamUrl
 
-        // 2. Fallback for external playlist tracks (Spotify/GitHub): Search JioSaavn by Title + Artist
-        Log.d(TAG, "Direct resolution failed for ID '${track.id}', searching JioSaavn for: ${track.title} ${track.artist}")
-        val query = "${track.title} ${track.artist}".trim()
-        val results = search(query)
-        if (results.isNotEmpty()) {
-            val matchedTrack = results.first()
-            streamUrl = resolveStream(matchedTrack.id)
-            if (!streamUrl.isNullOrEmpty()) {
-                Log.d(TAG, "Matched external track '${track.title}' to JioSaavn ID: ${matchedTrack.id}")
-                return@withContext streamUrl
+        if (track.title.isNotBlank()) {
+            val query = "${track.title} ${track.artist}".trim()
+            val results = search(query)
+            if (results.isNotEmpty()) {
+                val matchedTrack = results.first()
+                streamUrl = resolveStream(matchedTrack.id)
+                if (!streamUrl.isNullOrEmpty()) {
+                    Log.d(TAG, "Matched external track '${track.title}' to JioSaavn ID: ${matchedTrack.id}")
+                    return@withContext streamUrl
+                }
             }
+
+            Log.d(TAG, "Attempting YouTube Music fallback stream for: $query")
+            val ytFallback = YouTubeRepository.searchAndResolve(query)
+            if (!ytFallback.isNullOrEmpty()) return@withContext ytFallback
         }
         null
     }
@@ -461,8 +530,8 @@ object MusicRepository {
                 val item = list.getJSONObject(i)
                 val type = item.optString("type").lowercase()
 
-                // Filter out non-song items (playlists, albums, modules, charts)
-                if (type.isNotBlank() && type != "song") continue
+                // Filter out non-song items (keep songs, tracks, music, song_details, or empty type)
+                if (type.isNotBlank() && type != "song" && type != "track" && type != "music" && type != "song_details") continue
 
                 val id = item.optString("id").ifBlank { item.optString("song_id") }
                 val title = cleanText(

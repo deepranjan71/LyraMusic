@@ -1,5 +1,6 @@
 package com.deep.musicplayer
 
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
@@ -18,6 +19,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontWeight
+import kotlinx.coroutines.launch
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import coil.compose.AsyncImage
@@ -27,8 +29,10 @@ fun ArtistDetailScreen(
     artist: Artist,
     onBack: () -> Unit,
     onTrackSelected: (List<Track>, Int) -> Unit,
-    onAlbumSelected: (Album) -> Unit = {}
+    onAlbumSelected: (Album) -> Unit = {},
+    onArtistSelected: (Artist) -> Unit = {}
 ) {
+    val coroutineScope = rememberCoroutineScope()
     var artistCatalog by remember { mutableStateOf(ArtistCatalog()) }
     var isLoading by remember { mutableStateOf(true) }
     var selectedOptionTrack by remember { mutableStateOf<Track?>(null) }
@@ -43,7 +47,11 @@ fun ArtistDetailScreen(
     val albums = artistCatalog.albums
     val bio = artistCatalog.bio
 
-    Column(modifier = Modifier.fillMaxSize()) {
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(MaterialTheme.colorScheme.background)
+    ) {
         // Top Navigation Bar
         Row(
             modifier = Modifier
@@ -156,17 +164,34 @@ fun ArtistDetailScreen(
                         )
                         Spacer(modifier = Modifier.height(20.dp))
 
-                        Button(
-                            onClick = {
-                                if (topSongs.isNotEmpty()) {
-                                    onTrackSelected(topSongs, 0)
-                                }
-                            },
-                            modifier = Modifier.fillMaxWidth(0.6f)
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Icon(Icons.Default.PlayArrow, contentDescription = "Play")
-                            Spacer(modifier = Modifier.width(8.dp))
-                            Text("Play All Hits")
+                            Button(
+                                onClick = {
+                                    if (topSongs.isNotEmpty()) {
+                                        onTrackSelected(topSongs, 0)
+                                    }
+                                }
+                            ) {
+                                Icon(Icons.Default.PlayArrow, contentDescription = "Play")
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text("Play Hits")
+                            }
+
+                            OutlinedButton(
+                                onClick = {
+                                    coroutineScope.launch {
+                                        val radioTracks = RecommendationEngine.generateArtistRadio(artist.name)
+                                        if (radioTracks.isNotEmpty()) {
+                                            onTrackSelected(radioTracks, 0)
+                                        }
+                                    }
+                                }
+                            ) {
+                                Text("📻 Start Radio", fontWeight = FontWeight.Bold)
+                            }
                         }
                     }
                 }
@@ -204,7 +229,55 @@ fun ArtistDetailScreen(
                     }
                 }
 
-                // 3. Albums & Singles Carousel
+                // 3a. Fans Also Like / Similar Artists Carousel
+                val similarArtists = artistCatalog.similarArtists
+                if (similarArtists.isNotEmpty()) {
+                    item(key = "similar_artists_section") {
+                        Text(
+                            text = "Fans Also Like",
+                            style = MaterialTheme.typography.titleLarge,
+                            fontWeight = FontWeight.Bold,
+                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp)
+                        )
+
+                        LazyRow(
+                            contentPadding = PaddingValues(horizontal = 16.dp),
+                            horizontalArrangement = Arrangement.spacedBy(16.dp),
+                            modifier = Modifier.padding(bottom = 16.dp)
+                        ) {
+                            itemsIndexed(
+                                items = similarArtists,
+                                key = { index, simArtist -> "sim_${simArtist.id}_$index" }
+                            ) { _, simArtist ->
+                                Column(
+                                    modifier = Modifier
+                                        .width(96.dp)
+                                        .clickable { onArtistSelected(simArtist) },
+                                    horizontalAlignment = Alignment.CenterHorizontally
+                                ) {
+                                    AsyncImage(
+                                        model = simArtist.imageUrl,
+                                        contentDescription = simArtist.name,
+                                        contentScale = ContentScale.Crop,
+                                        modifier = Modifier
+                                            .size(96.dp)
+                                            .clip(CircleShape)
+                                    )
+                                    Spacer(modifier = Modifier.height(6.dp))
+                                    Text(
+                                        text = simArtist.name,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        fontWeight = FontWeight.Medium,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // 3b. Albums & Singles Carousel
                 if (albums.isNotEmpty()) {
                     item(key = "artist_albums_section") {
                         Text(

@@ -26,6 +26,7 @@ data class Artist(
 data class ArtistCatalog(
     val topSongs: List<Track> = emptyList(),
     val albums: List<Album> = emptyList(),
+    val similarArtists: List<Artist> = emptyList(),
     val bio: String = ""
 )
 

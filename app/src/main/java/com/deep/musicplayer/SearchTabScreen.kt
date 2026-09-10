@@ -77,14 +77,14 @@ fun SearchTabScreen(
         )
     }
 
-    // Debounced Live Search-as-you-type (300ms) with Rich Results
+    // Debounced Live Search-as-you-type (150ms) with Parallel Rich Results
     LaunchedEffect(searchQuery) {
         if (searchQuery.isBlank()) {
             richResult = RichSearchResult()
             isLoading = false
             return@LaunchedEffect
         }
-        delay(300)
+        delay(150)
         isLoading = true
         richResult = MusicRepository.searchRich(searchQuery.trim())
         isLoading = false

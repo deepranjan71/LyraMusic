@@ -6,14 +6,21 @@ import android.content.Intent
 import android.media.AudioAttributes as AndroidAudioAttributes
 import android.media.AudioFocusRequest
 import android.media.AudioManager
+import android.net.Uri
 import android.os.Build
 import androidx.media3.common.AudioAttributes as Media3AudioAttributes
 import androidx.media3.common.C
+import androidx.media3.common.MediaItem
+import androidx.media3.common.MediaMetadata
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.session.MediaSession
 import androidx.media3.session.MediaSessionService
+import androidx.media3.session.SessionResult
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 
 @UnstableApi
 class PlaybackService : MediaSessionService() {
@@ -21,26 +28,66 @@ class PlaybackService : MediaSessionService() {
     private var exoPlayer: ExoPlayer? = null
     private var audioManager: AudioManager? = null
     private var audioFocusRequest: AudioFocusRequest? = null
+    private val serviceScope = CoroutineScope(Dispatchers.Main)
 
     private val audioFocusChangeListener = AudioManager.OnAudioFocusChangeListener { focusChange ->
         when (focusChange) {
             AudioManager.AUDIOFOCUS_LOSS -> {
-                // Another app started playing media -> Pause song
                 exoPlayer?.pause()
             }
             AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> {
-                // Incoming or active phone call -> Pause song
                 exoPlayer?.pause()
             }
             AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK -> {
-                // Notification sound arrived -> IGNORE! Keep playing uninterrupted!
+                // Ignore notification sounds
             }
             AudioManager.AUDIOFOCUS_GAIN -> {
-                // Regained focus after phone call or interruption ended -> Resume
                 if ((exoPlayer?.mediaItemCount ?: 0) > 0) {
                     exoPlayer?.play()
                 }
             }
+        }
+    }
+
+    private val sessionCallback = object : MediaSession.Callback {
+        override fun onConnect(
+            session: MediaSession,
+            controller: MediaSession.ControllerInfo
+        ): MediaSession.ConnectionResult {
+            val sessionCommands = MediaSession.ConnectionResult.DEFAULT_SESSION_COMMANDS.buildUpon()
+                .build()
+            val playerCommands = MediaSession.ConnectionResult.DEFAULT_PLAYER_COMMANDS.buildUpon()
+                .add(Player.COMMAND_SEEK_TO_NEXT)
+                .add(Player.COMMAND_SEEK_TO_NEXT_MEDIA_ITEM)
+                .add(Player.COMMAND_SEEK_TO_PREVIOUS)
+                .add(Player.COMMAND_SEEK_TO_PREVIOUS_MEDIA_ITEM)
+                .add(Player.COMMAND_SEEK_IN_CURRENT_MEDIA_ITEM)
+                .add(Player.COMMAND_PLAY_PAUSE)
+                .build()
+            return MediaSession.ConnectionResult.AcceptedResultBuilder(session)
+                .setAvailableSessionCommands(sessionCommands)
+                .setAvailablePlayerCommands(playerCommands)
+                .build()
+        }
+
+        @Suppress("DEPRECATION")
+        override fun onPlayerCommandRequest(
+            session: MediaSession,
+            controller: MediaSession.ControllerInfo,
+            playerCommand: Int
+        ): Int {
+            if (playerCommand == Player.COMMAND_SEEK_TO_NEXT || playerCommand == Player.COMMAND_SEEK_TO_NEXT_MEDIA_ITEM) {
+                val nextTrack = QueueManager.moveToNext()
+                if (nextTrack != null) {
+                    playTrackFromService(nextTrack)
+                }
+            } else if (playerCommand == Player.COMMAND_SEEK_TO_PREVIOUS || playerCommand == Player.COMMAND_SEEK_TO_PREVIOUS_MEDIA_ITEM) {
+                val prevTrack = QueueManager.moveToPrevious()
+                if (prevTrack != null) {
+                    playTrackFromService(prevTrack)
+                }
+            }
+            return SessionResult.RESULT_SUCCESS
         }
     }
 
@@ -49,21 +96,18 @@ class PlaybackService : MediaSessionService() {
 
         audioManager = getSystemService(AUDIO_SERVICE) as? AudioManager
 
-        // Configure Media3 AudioAttributes for ExoPlayer
         val media3AudioAttributes = Media3AudioAttributes.Builder()
             .setUsage(C.USAGE_MEDIA)
             .setContentType(C.AUDIO_CONTENT_TYPE_MUSIC)
             .build()
 
-        // Build ExoPlayer with custom Audio Focus handling so notification sounds don't interrupt playback
         val player = ExoPlayer.Builder(this)
             .setAudioAttributes(media3AudioAttributes, /* handleAudioFocus = */ false)
-            .setHandleAudioBecomingNoisy(true) // Pauses automatically when headphones/bluetooth disconnect
+            .setHandleAudioBecomingNoisy(true)
             .build()
 
         exoPlayer = player
 
-        // Listen for player state changes and audio session ID to attach Equalizer
         player.addListener(object : Player.Listener {
             override fun onAudioSessionIdChanged(audioSessionId: Int) {
                 if (audioSessionId != C.AUDIO_SESSION_ID_UNSET && audioSessionId != 0) {
@@ -84,7 +128,6 @@ class PlaybackService : MediaSessionService() {
             }
         })
 
-        // PendingIntent to launch MainActivity when notification shade is tapped
         val intent = Intent(this, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
         }
@@ -97,7 +140,34 @@ class PlaybackService : MediaSessionService() {
 
         mediaSession = MediaSession.Builder(this, player)
             .setSessionActivity(pendingIntent)
+            .setCallback(sessionCallback)
             .build()
+    }
+
+    private fun playTrackFromService(track: Track) {
+        serviceScope.launch {
+            val streamUrl = MusicRepository.resolveStreamForTrack(track)
+            if (!streamUrl.isNullOrEmpty()) {
+                val mediaItem = MediaItem.Builder()
+                    .setMediaId(track.id)
+                    .setUri(Uri.parse(streamUrl))
+                    .setMediaMetadata(
+                        MediaMetadata.Builder()
+                            .setTitle(track.title)
+                            .setArtist(track.artist)
+                            .setArtworkUri(Uri.parse(track.thumbnailUrl))
+                            .build()
+                    ).build()
+                exoPlayer?.run {
+                    setMediaItem(mediaItem)
+                    prepare()
+                    play()
+                }
+            } else {
+                val next = QueueManager.moveToNext()
+                if (next != null) playTrackFromService(next)
+            }
+        }
     }
 
     private fun requestCustomAudioFocus(): Boolean {
@@ -111,7 +181,7 @@ class PlaybackService : MediaSessionService() {
                         .build()
                 )
                 .setAcceptsDelayedFocusGain(true)
-                .setWillPauseWhenDucked(false) // DO NOT PAUSE OR DUCK FOR NOTIFICATIONS
+                .setWillPauseWhenDucked(false)
                 .setOnAudioFocusChangeListener(audioFocusChangeListener)
                 .build()
             this.audioFocusRequest = request

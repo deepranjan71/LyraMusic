@@ -1,5 +1,6 @@
 package com.deep.musicplayer
 
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.snapping.rememberSnapFlingBehavior
 import androidx.compose.foundation.layout.*
@@ -10,14 +11,16 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.MoreVert
-import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -39,6 +42,11 @@ fun AppleMusicHomeScreen(
 
     var isLoading by remember { mutableStateOf(!isCacheReady) }
     var selectedOptionTrack by remember { mutableStateOf<Track?>(null) }
+    var customPromptText by remember { mutableStateOf("") }
+    var isGeneratingMood by remember { mutableStateOf(false) }
+    var suggestedTracks by remember { mutableStateOf<List<Track>>(emptyList()) }
+    var similarToLastArtist by remember { mutableStateOf<List<Artist>>(emptyList()) }
+    val lastArtistName = RecentlyPlayedManager.recentlyPlayedTracks.firstOrNull()?.artist.orEmpty()
 
     val topArtists = remember {
         listOf(
@@ -72,6 +80,21 @@ fun AppleMusicHomeScreen(
         }
     }
 
+    LaunchedEffect(RecentlyPlayedManager.recentlyPlayedTracks.size, LikedSongsManager.likedTracks.value.size) {
+        coroutineScope.launch {
+            suggestedTracks = RecommendationEngine.getPersonalizedSuggestions()
+        }
+    }
+
+    LaunchedEffect(lastArtistName) {
+        if (lastArtistName.isNotBlank() && lastArtistName != "Unknown Artist") {
+            coroutineScope.launch {
+                val catalog = MusicRepository.getArtistCatalog(lastArtistName)
+                similarToLastArtist = catalog.similarArtists
+            }
+        }
+    }
+
     if (isLoading && !isCacheReady) {
         HomeSkeletonScreen()
         return
@@ -81,7 +104,7 @@ fun AppleMusicHomeScreen(
         modifier = Modifier.fillMaxSize(),
         contentPadding = PaddingValues(bottom = 140.dp)
     ) {
-        // Top Header Row: "Listen Now" + Settings Icon
+        // 1. Top Header Row: "Listen Now" + Settings Gear Icon
         item(key = "header_title") {
             Row(
                 modifier = Modifier
@@ -106,7 +129,426 @@ fun AppleMusicHomeScreen(
             }
         }
 
-        // 1a. Featured Albums Carousel
+        // 2. Redesigned AI DJ Master Hero Card
+        item(key = "ai_dj_hero_card") {
+            Card(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 6.dp),
+                shape = RoundedCornerShape(20.dp),
+                colors = CardDefaults.cardColors(containerColor = Color.Transparent)
+            ) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(
+                            brush = Brush.horizontalGradient(
+                                colors = listOf(Color(0xFF282038), Color(0xFF1B1626), Color(0xFF121218))
+                            )
+                        )
+                        .padding(16.dp)
+                ) {
+                    Column {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Icon(
+                                imageVector = Icons.Default.AutoAwesome,
+                                contentDescription = null,
+                                tint = Color.White,
+                                modifier = Modifier.size(22.dp)
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text(
+                                text = "Lyra AI DJ & Playlist Generator",
+                                style = MaterialTheme.typography.titleMedium,
+                                fontWeight = FontWeight.Bold,
+                                color = Color.White
+                            )
+                        }
+
+                        Spacer(modifier = Modifier.height(12.dp))
+
+                        // Custom Prompt Bar
+                        OutlinedTextField(
+                            value = customPromptText,
+                            onValueChange = { customPromptText = it },
+                            placeholder = { Text("Ask AI: e.g. 2am rain drive, 90s sangeet...", color = Color.White.copy(alpha = 0.7f)) },
+                            singleLine = true,
+                            shape = RoundedCornerShape(16.dp),
+                            modifier = Modifier.fillMaxWidth(),
+                            colors = OutlinedTextFieldDefaults.colors(
+                                focusedBorderColor = Color.White,
+                                unfocusedBorderColor = Color.White.copy(alpha = 0.5f),
+                                focusedContainerColor = Color.Black.copy(alpha = 0.25f),
+                                unfocusedContainerColor = Color.Black.copy(alpha = 0.2f),
+                                focusedTextColor = Color.White,
+                                unfocusedTextColor = Color.White
+                            ),
+                            trailingIcon = {
+                                if (customPromptText.isNotBlank()) {
+                                    TextButton(
+                                        onClick = {
+                                            val prompt = customPromptText.trim()
+                                            isGeneratingMood = true
+                                            coroutineScope.launch {
+                                                val aiAlbum = GeminiLLMManager.generatePlaylistWithLLM(prompt)
+                                                isGeneratingMood = false
+                                                onAlbumSelected(aiAlbum)
+                                            }
+                                        }
+                                    ) {
+                                        Text("Generate", fontWeight = FontWeight.Bold, color = Color.White)
+                                    }
+                                }
+                            }
+                        )
+
+                        Spacer(modifier = Modifier.height(14.dp))
+
+                        if (isGeneratingMood) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.Center
+                            ) {
+                                LyraWaveformLoading(maxHeight = 24.dp)
+                                Spacer(modifier = Modifier.width(10.dp))
+                                Text(
+                                    text = "Curating AI Playlist...",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    fontWeight = FontWeight.Bold,
+                                    color = Color.White
+                                )
+                            }
+                        } else {
+                            // Mood & Category Chips (Including 🔥 Trending Songs Chip!)
+                            LazyRow(
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                // 🔥 Trending Songs Chip
+                                item {
+                                    SuggestionChip(
+                                        onClick = {
+                                            if (trendingTracks.isNotEmpty()) {
+                                                val cover = trendingTracks.first().thumbnailUrl
+                                                val trendingAlbum = Album(
+                                                    id = "trending_all_album",
+                                                    title = "🔥 Trending Songs",
+                                                    artist = "Top Daily Hits",
+                                                    coverUrl = cover,
+                                                    year = "2025",
+                                                    tracks = trendingTracks
+                                                )
+                                                onAlbumSelected(trendingAlbum)
+                                            }
+                                        },
+                                        label = {
+                                            Text(
+                                                text = "🔥 Trending Songs",
+                                                fontWeight = FontWeight.ExtraBold,
+                                                color = Color.White,
+                                                style = MaterialTheme.typography.bodySmall
+                                            )
+                                        },
+                                        colors = SuggestionChipDefaults.suggestionChipColors(
+                                            containerColor = Color.White.copy(alpha = 0.25f)
+                                        ),
+                                        shape = RoundedCornerShape(20.dp)
+                                    )
+                                }
+
+                                // AI Mood Chips
+                                itemsIndexed(AIMoodRepository.defaultMoods) { _, mood ->
+                                    SuggestionChip(
+                                        onClick = {
+                                            isGeneratingMood = true
+                                            coroutineScope.launch {
+                                                val aiAlbum = AIMoodRepository.generateMoodPlaylist(mood)
+                                                isGeneratingMood = false
+                                                onAlbumSelected(aiAlbum)
+                                            }
+                                        },
+                                        label = {
+                                            Text(
+                                                text = "${mood.icon} ${mood.name}",
+                                                fontWeight = FontWeight.Bold,
+                                                color = Color.White,
+                                                style = MaterialTheme.typography.bodySmall
+                                            )
+                                        },
+                                        colors = SuggestionChipDefaults.suggestionChipColors(
+                                            containerColor = Color.White.copy(alpha = 0.2f)
+                                        ),
+                                        shape = RoundedCornerShape(20.dp)
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            Spacer(modifier = Modifier.height(16.dp))
+        }
+
+        // 3. Recently Played Carousel (0ms Instant Access)
+        val recentTracks = RecentlyPlayedManager.recentlyPlayedTracks
+        if (recentTracks.isNotEmpty()) {
+            item(key = "recently_played_header") {
+                SectionHeader(title = "Recently Played")
+                val recentListState = rememberLazyListState()
+                LazyRow(
+                    state = recentListState,
+                    flingBehavior = rememberSnapFlingBehavior(lazyListState = recentListState),
+                    contentPadding = PaddingValues(horizontal = 16.dp),
+                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    itemsIndexed(recentTracks, key = { index, trk -> "recent_${trk.id}_$index" }) { index, trk ->
+                        Column(
+                            modifier = Modifier
+                                .width(120.dp)
+                                .clickable { onTrackSelected(recentTracks, index) }
+                        ) {
+                            Card(
+                                shape = RoundedCornerShape(12.dp),
+                                elevation = CardDefaults.cardElevation(defaultElevation = 2.dp),
+                                modifier = Modifier.size(120.dp)
+                            ) {
+                                AsyncImage(
+                                    model = trk.thumbnailUrl,
+                                    contentDescription = trk.title,
+                                    contentScale = ContentScale.Crop,
+                                    modifier = Modifier.fillMaxSize()
+                                )
+                            }
+                            Spacer(modifier = Modifier.height(6.dp))
+                            Text(
+                                text = trk.title,
+                                fontWeight = FontWeight.SemiBold,
+                                style = MaterialTheme.typography.bodySmall,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Text(
+                                text = trk.artist,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                }
+                Spacer(modifier = Modifier.height(20.dp))
+            }
+        }
+
+        // 3b. Personalized "Suggested For You" Carousel (Learns from user listening)
+        if (suggestedTracks.isNotEmpty()) {
+            item(key = "suggested_for_you_header") {
+                SectionHeader(title = "✨ Suggested For You")
+                val suggestedListState = rememberLazyListState()
+                LazyRow(
+                    state = suggestedListState,
+                    flingBehavior = rememberSnapFlingBehavior(lazyListState = suggestedListState),
+                    contentPadding = PaddingValues(horizontal = 16.dp),
+                    horizontalArrangement = Arrangement.spacedBy(14.dp)
+                ) {
+                    itemsIndexed(suggestedTracks, key = { index, trk -> "sug_${trk.id}_$index" }) { index, trk ->
+                        Column(
+                            modifier = Modifier
+                                .width(135.dp)
+                                .clickable { onTrackSelected(suggestedTracks, index) }
+                        ) {
+                            Card(
+                                shape = RoundedCornerShape(14.dp),
+                                elevation = CardDefaults.cardElevation(defaultElevation = 3.dp),
+                                modifier = Modifier
+                                    .size(135.dp)
+                                    .aspectRatio(1f)
+                            ) {
+                                AsyncImage(
+                                    model = trk.thumbnailUrl,
+                                    contentDescription = trk.title,
+                                    contentScale = ContentScale.Crop,
+                                    modifier = Modifier.fillMaxSize()
+                                )
+                            }
+                            Spacer(modifier = Modifier.height(6.dp))
+                            Text(
+                                text = trk.title,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Text(
+                                text = trk.artist,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                }
+                Spacer(modifier = Modifier.height(24.dp))
+            }
+        }
+
+        // 3c. Keep Listening (2-Row High-Density Grid)
+        val keepListeningTracks = RecentlyPlayedManager.recentlyPlayedTracks
+        if (keepListeningTracks.isNotEmpty()) {
+            item(key = "keep_listening_header") {
+                SectionHeader(title = "Keep Listening")
+                val row1Tracks = keepListeningTracks.filterIndexed { idx, _ -> idx % 2 == 0 }
+                val row2Tracks = keepListeningTracks.filterIndexed { idx, _ -> idx % 2 == 1 }
+
+                Column(
+                    modifier = Modifier.padding(horizontal = 16.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    // Row 1
+                    LazyRow(
+                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        itemsIndexed(row1Tracks) { _, trk ->
+                            val index = keepListeningTracks.indexOf(trk)
+                            Surface(
+                                shape = RoundedCornerShape(12.dp),
+                                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.4f),
+                                modifier = Modifier
+                                    .width(220.dp)
+                                    .height(58.dp)
+                                    .clickable { onTrackSelected(keepListeningTracks, index) }
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(6.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    AsyncImage(
+                                        model = trk.thumbnailUrl,
+                                        contentDescription = trk.title,
+                                        contentScale = ContentScale.Crop,
+                                        modifier = Modifier
+                                            .size(46.dp)
+                                            .clip(RoundedCornerShape(8.dp))
+                                    )
+                                    Spacer(modifier = Modifier.width(10.dp))
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = trk.title,
+                                            fontWeight = FontWeight.SemiBold,
+                                            style = MaterialTheme.typography.bodyMedium,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                        Text(
+                                            text = trk.artist,
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // Row 2
+                    if (row2Tracks.isNotEmpty()) {
+                        LazyRow(
+                            horizontalArrangement = Arrangement.spacedBy(12.dp)
+                        ) {
+                            itemsIndexed(row2Tracks) { _, trk ->
+                                val index = keepListeningTracks.indexOf(trk)
+                                Surface(
+                                    shape = RoundedCornerShape(12.dp),
+                                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.4f),
+                                    modifier = Modifier
+                                        .width(220.dp)
+                                        .height(58.dp)
+                                        .clickable { onTrackSelected(keepListeningTracks, index) }
+                                ) {
+                                    Row(
+                                        modifier = Modifier.padding(6.dp),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        AsyncImage(
+                                            model = trk.thumbnailUrl,
+                                            contentDescription = trk.title,
+                                            contentScale = ContentScale.Crop,
+                                            modifier = Modifier
+                                                .size(46.dp)
+                                                .clip(RoundedCornerShape(8.dp))
+                                        )
+                                        Spacer(modifier = Modifier.width(10.dp))
+                                        Column(modifier = Modifier.weight(1f)) {
+                                            Text(
+                                                text = trk.title,
+                                                fontWeight = FontWeight.SemiBold,
+                                                style = MaterialTheme.typography.bodyMedium,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                            Text(
+                                                text = trk.artist,
+                                                style = MaterialTheme.typography.bodySmall,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                Spacer(modifier = Modifier.height(24.dp))
+            }
+        }
+
+        // 3d. Dynamic "Similar to <Artist>" Section (e.g. Similar to BTS, Similar to Arijit Singh)
+        if (lastArtistName.isNotBlank() && similarToLastArtist.isNotEmpty()) {
+            item(key = "similar_to_last_artist_header") {
+                SectionHeader(title = "Similar to $lastArtistName")
+                val simListState = rememberLazyListState()
+                LazyRow(
+                    state = simListState,
+                    flingBehavior = rememberSnapFlingBehavior(lazyListState = simListState),
+                    contentPadding = PaddingValues(horizontal = 16.dp),
+                    horizontalArrangement = Arrangement.spacedBy(16.dp)
+                ) {
+                    itemsIndexed(similarToLastArtist, key = { index, simArtist -> "sim_home_${simArtist.id}_$index" }) { _, simArtist ->
+                        Column(
+                            modifier = Modifier
+                                .width(100.dp)
+                                .clickable { onArtistSelected(simArtist) },
+                            horizontalAlignment = Alignment.CenterHorizontally
+                        ) {
+                            AsyncImage(
+                                model = simArtist.imageUrl,
+                                contentDescription = simArtist.name,
+                                contentScale = ContentScale.Crop,
+                                modifier = Modifier
+                                    .size(100.dp)
+                                    .clip(CircleShape)
+                            )
+                            Spacer(modifier = Modifier.height(6.dp))
+                            Text(
+                                text = simArtist.name,
+                                style = MaterialTheme.typography.bodySmall,
+                                fontWeight = FontWeight.Medium,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                }
+                Spacer(modifier = Modifier.height(24.dp))
+            }
+        }
+
+        // 4. Featured Albums Carousel
         if (featuredAlbums.isNotEmpty()) {
             item(key = "featured_albums_header") {
                 SectionHeader(title = "Featured Albums")
@@ -125,7 +567,7 @@ fun AppleMusicHomeScreen(
             }
         }
 
-        // 1b. Spotify Featured Playlists Carousel
+        // 5. Spotify Featured Playlists Carousel
         if (spotifyPlaylists.isNotEmpty()) {
             item(key = "spotify_playlists_header") {
                 SectionHeader(title = "Spotify Featured Playlists")
@@ -144,7 +586,7 @@ fun AppleMusicHomeScreen(
             }
         }
 
-        // 2. Favorite Artists
+        // 6. Favorite Artists
         if (topArtists.isNotEmpty()) {
             item(key = "top_artists_header") {
                 SectionHeader(title = "Favorite Artists")
@@ -184,7 +626,7 @@ fun AppleMusicHomeScreen(
             }
         }
 
-        // 3. Quick Picks 2x2 Grid
+        // 7. Quick Picks 2x2 Grid
         if (trendingTracks.isNotEmpty()) {
             item(key = "quick_picks_header") {
                 SectionHeader(title = "Quick Picks")
@@ -232,53 +674,6 @@ fun AppleMusicHomeScreen(
                                 }
                             }
                         }
-                    }
-                }
-                Spacer(modifier = Modifier.height(24.dp))
-            }
-
-            // 4. Trending Today
-            item(key = "trending_today_header") { SectionHeader(title = "Trending Today") }
-            itemsIndexed(
-                items = trendingTracks,
-                key = { index, track -> "trending_${track.id}_$index" }
-            ) { index, track ->
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clickable { onTrackSelected(trendingTracks, index) }
-                        .padding(horizontal = 16.dp, vertical = 8.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    AsyncImage(
-                        model = track.thumbnailUrl,
-                        contentDescription = track.title,
-                        contentScale = ContentScale.Crop,
-                        modifier = Modifier
-                            .size(50.dp)
-                            .clip(RoundedCornerShape(8.dp))
-                    )
-                    Spacer(modifier = Modifier.width(14.dp))
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = track.title,
-                            style = MaterialTheme.typography.titleMedium,
-                            fontWeight = FontWeight.SemiBold,
-                            maxLines = 1
-                        )
-                        Text(
-                            text = track.artist,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            maxLines = 1
-                        )
-                    }
-                    IconButton(onClick = { selectedOptionTrack = track }) {
-                        Icon(
-                            imageVector = Icons.Default.MoreVert,
-                            contentDescription = "Options",
-                            tint = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
                     }
                 }
             }

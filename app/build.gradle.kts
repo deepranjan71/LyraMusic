@@ -27,9 +27,28 @@ android {
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 
+    signingConfigs {
+        create("release") {
+            storeFile = file("lyra-release-key.jks")
+            storePassword = "lyra123456"
+            keyAlias = "lyra"
+            keyPassword = "lyra123456"
+            enableV1Signing = true
+            enableV2Signing = true
+        }
+        getByName("debug") {
+            enableV1Signing = true
+            enableV2Signing = true
+        }
+    }
+
     buildTypes {
+        debug {
+            signingConfig = signingConfigs.getByName("debug")
+        }
         release {
             isMinifyEnabled = false
+            signingConfig = signingConfigs.getByName("release")
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
@@ -98,5 +117,5 @@ dependencies {
     implementation("androidx.compose.material:material-icons-extended:1.7.5")
     implementation("androidx.palette:palette-ktx:1.0.0")
     implementation("com.google.code.gson:gson:2.10.1")
-    implementation("androidx.palette:palette-ktx:1.0.0")
+    implementation("com.google.ai.client.generativeai:generativeai:0.9.0")
 }

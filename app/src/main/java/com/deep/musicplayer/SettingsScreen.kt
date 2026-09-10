@@ -37,8 +37,11 @@ fun SettingsScreen(
 ) {
     val context = LocalContext.current
 
-    var selectedQuality by remember { mutableStateOf("High (320 kbps)") }
+    val selectedQuality = SettingsManager.preferredQuality
     val qualityOptions = remember { listOf("High (320 kbps)", "Medium (160 kbps)", "Saver (96 kbps)") }
+
+    val selectedProvider = SettingsManager.preferredSource
+    val providerOptions = remember { listOf("Auto Hybrid (JioSaavn + YouTube)", "JioSaavn 320kbps Only", "YouTube Music Only") }
 
     val presets = remember { listOf("Bass Heavy", "Flat", "Pop", "Rock", "Jazz", "Vocal Boost") }
     val bandFrequencies = remember { listOf("60 Hz", "230 Hz", "910 Hz", "3.6 kHz", "14 kHz") }
@@ -108,19 +111,69 @@ fun SettingsScreen(
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .clip(RoundedCornerShape(10.dp))
-                                    .clickable { selectedQuality = option }
+                                    .clickable { SettingsManager.updateQuality(option) }
                                     .padding(vertical = 8.dp, horizontal = 4.dp),
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
                                 RadioButton(
                                     selected = selectedQuality == option,
-                                    onClick = { selectedQuality = option }
+                                    onClick = { SettingsManager.updateQuality(option) }
                                 )
                                 Spacer(modifier = Modifier.width(8.dp))
                                 Text(
                                     text = option,
                                     style = MaterialTheme.typography.bodyMedium,
                                     fontWeight = if (selectedQuality == option) FontWeight.Bold else FontWeight.Normal
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Section 1b: Preferred Audio Source
+            item(key = "audio_provider_section") {
+                Card(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(16.dp),
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.35f))
+                ) {
+                    Column(modifier = Modifier.padding(16.dp)) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Icon(
+                                imageVector = Icons.Default.MusicNote,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(22.dp)
+                            )
+                            Spacer(modifier = Modifier.width(10.dp))
+                            Text(
+                                text = "Preferred Audio Source",
+                                style = MaterialTheme.typography.titleMedium,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
+
+                        Spacer(modifier = Modifier.height(12.dp))
+
+                        providerOptions.forEach { provider ->
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .clickable { SettingsManager.updateSource(provider) }
+                                    .padding(vertical = 8.dp, horizontal = 4.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                RadioButton(
+                                    selected = selectedProvider == provider,
+                                    onClick = { SettingsManager.updateSource(provider) }
+                                )
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Text(
+                                    text = provider,
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    fontWeight = if (selectedProvider == provider) FontWeight.Bold else FontWeight.Normal
                                 )
                             }
                         }

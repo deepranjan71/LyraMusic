@@ -19,6 +19,14 @@ object QueueManager {
         currentIndex = startIndex.coerceIn(0, (tracks.size - 1).coerceAtLeast(0))
     }
 
+    fun appendTracks(tracks: List<Track>) {
+        if (tracks.isEmpty()) return
+        val newTracks = tracks.filter { trk -> currentQueue.none { it.id == trk.id } }
+        if (newTracks.isNotEmpty()) {
+            currentQueue = currentQueue + newTracks
+        }
+    }
+
     fun hasNext(): Boolean = currentIndex < currentQueue.size - 1
 
     fun hasPrevious(): Boolean = currentIndex > 0
