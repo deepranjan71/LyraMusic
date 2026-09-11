@@ -1,5 +1,6 @@
 package com.deep.musicplayer
 
+import android.widget.Toast
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
@@ -25,6 +26,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -38,6 +40,7 @@ fun LibraryTabScreen(
     val likedTracks = LikedSongsManager.likedTracks.value
     val customPlaylists = PlaylistManager.playlists.value
     val recentTracks = RecentlyPlayedManager.recentlyPlayedTracks.toList()
+    val context = LocalContext.current
 
     var selectedOptionTrack by remember { mutableStateOf<Track?>(null) }
     var showCreatePlaylistDialog by remember { mutableStateOf(false) }
@@ -176,8 +179,25 @@ fun LibraryTabScreen(
                     LibraryGridTile(
                         icon = Icons.Default.Download,
                         title = "Downloaded",
-                        subtitle = "Offline songs",
-                        modifier = Modifier.weight(1f)
+                        subtitle = "${DownloadedSongsManager.downloadedTracks.value.size} offline songs",
+                        modifier = Modifier
+                            .weight(1f)
+                            .clickable {
+                                val downloadedList = DownloadedSongsManager.downloadedTracks.value
+                                if (downloadedList.isNotEmpty()) {
+                                    val downloadedAlbum = Album(
+                                        id = "downloaded_album",
+                                        title = "Downloaded Songs",
+                                        artist = "Offline Library",
+                                        coverUrl = downloadedList.first().thumbnailUrl,
+                                        year = "2025",
+                                        tracks = downloadedList
+                                    )
+                                    onAlbumSelected(downloadedAlbum)
+                                } else {
+                                    Toast.makeText(context, "No downloaded songs yet", Toast.LENGTH_SHORT).show()
+                                }
+                            }
                     )
                     LibraryGridTile(
                         icon = Icons.Default.Album,

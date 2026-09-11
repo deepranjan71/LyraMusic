@@ -1,9 +1,12 @@
 package com.deep.musicplayer
 
 import android.content.ComponentName
+import android.content.Context
 import android.net.Uri
 import android.os.Bundle
+import android.os.Environment
 import android.widget.Toast
+import java.io.File
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
@@ -23,6 +26,11 @@ import androidx.compose.animation.slideOutVertically
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.Orientation
+import androidx.compose.foundation.gestures.draggable
+import androidx.compose.foundation.gestures.rememberDraggableState
+import androidx.compose.ui.unit.IntOffset
+import kotlin.math.roundToInt
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
@@ -62,6 +70,7 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         LikedSongsManager.init(applicationContext)
+        DownloadedSongsManager.init(applicationContext)
         PlaylistManager.init(applicationContext)
         SettingsManager.init(applicationContext)
         RecentlyPlayedManager.init(applicationContext)
@@ -196,10 +205,19 @@ fun AppleMusicRoot(controller: MediaController) {
     }
 
     fun playTrack(track: Track) {
+        val qIndex = QueueManager.currentQueue.indexOfFirst { it.id == track.id }
+        if (qIndex != -1) {
+            QueueManager.jumpToIndex(qIndex)
+        }
         RecentlyPlayedManager.addTrack(track)
         isResolvingStream = true
         coroutineScope.launch {
-            val streamUrl = MusicRepository.resolveStreamForTrack(track)
+            val localFile = getLocalTrackFile(context, track)
+            val streamUrl = if (localFile != null && localFile.exists()) {
+                Uri.fromFile(localFile).toString()
+            } else {
+                MusicRepository.resolveStreamForTrack(track)
+            }
             isResolvingStream = false
             if (!streamUrl.isNullOrEmpty()) {
                 val mediaItem = MediaItem.Builder()
@@ -216,7 +234,7 @@ fun AppleMusicRoot(controller: MediaController) {
                 controller.prepare()
                 controller.play()
             } else {
-                Toast.makeText(context, "Stream resolution failed", Toast.LENGTH_SHORT).show()
+                Toast.makeText(context, "Stream resolution failed (Offline / Not Downloaded)", Toast.LENGTH_SHORT).show()
                 val next = QueueManager.moveToNext()
                 if (next != null) playTrack(next)
             }
@@ -337,8 +355,8 @@ fun AppleMusicRoot(controller: MediaController) {
 
                     AnimatedVisibility(
                         visible = !showSettingsScreen,
-                        enter = slideInVertically(initialOffsetY = { it }, animationSpec = tween(350)),
-                        exit = slideOutVertically(targetOffsetY = { it }, animationSpec = tween(350))
+                        enter = slideInVertically(initialOffsetY = { it }, animationSpec = tween(450)),
+                        exit = slideOutVertically(targetOffsetY = { it }, animationSpec = tween(450))
                     ) {
                         NavigationBar(
                             containerColor = Color(0xFF0A0A0C),
@@ -380,8 +398,8 @@ fun AppleMusicRoot(controller: MediaController) {
                     targetState = currentTab,
                     transitionSpec = {
                         val isForward = tabList.indexOf(targetState) > tabList.indexOf(initialState)
-                        (fadeIn(animationSpec = tween(300)) + slideInHorizontally(animationSpec = tween(300)) { if (isForward) it / 4 else -it / 4 }) togetherWith
-                        (fadeOut(animationSpec = tween(250)) + slideOutHorizontally(animationSpec = tween(250)) { if (isForward) -it / 4 else it / 4 })
+                        (fadeIn(animationSpec = tween(400)) + slideInHorizontally(animationSpec = tween(400)) { if (isForward) it / 4 else -it / 4 }) togetherWith
+                        (fadeOut(animationSpec = tween(350)) + slideOutHorizontally(animationSpec = tween(350)) { if (isForward) -it / 4 else it / 4 })
                     },
                     label = "tab_transition"
                 ) { tab ->
@@ -423,8 +441,8 @@ fun AppleMusicRoot(controller: MediaController) {
                 // Artist Detail Screen Overlay with Solid Full-Screen Surface
                 AnimatedVisibility(
                     visible = selectedArtist != null,
-                    enter = slideInVertically(initialOffsetY = { it }, animationSpec = tween(350)) + fadeIn(animationSpec = tween(350)),
-                    exit = slideOutVertically(targetOffsetY = { it }, animationSpec = tween(300)) + fadeOut(animationSpec = tween(300))
+                    enter = slideInVertically(initialOffsetY = { it }, animationSpec = tween(450)) + fadeIn(animationSpec = tween(450)),
+                    exit = slideOutVertically(targetOffsetY = { it }, animationSpec = tween(400)) + fadeOut(animationSpec = tween(400))
                 ) {
                     selectedArtist?.let { artistObj ->
                         Surface(
@@ -454,8 +472,8 @@ fun AppleMusicRoot(controller: MediaController) {
                 // Album Detail Screen Overlay with Solid Full-Screen Surface
                 AnimatedVisibility(
                     visible = selectedAlbum != null,
-                    enter = slideInVertically(initialOffsetY = { it }, animationSpec = tween(350)) + fadeIn(animationSpec = tween(350)),
-                    exit = slideOutVertically(targetOffsetY = { it }, animationSpec = tween(300)) + fadeOut(animationSpec = tween(300))
+                    enter = slideInVertically(initialOffsetY = { it }, animationSpec = tween(450)) + fadeIn(animationSpec = tween(450)),
+                    exit = slideOutVertically(targetOffsetY = { it }, animationSpec = tween(400)) + fadeOut(animationSpec = tween(400))
                 ) {
                     selectedAlbum?.let { albumObj ->
                         Surface(
@@ -483,8 +501,8 @@ fun AppleMusicRoot(controller: MediaController) {
                 // Settings Screen Overlay with Solid Full-Screen Surface
                 AnimatedVisibility(
                     visible = showSettingsScreen,
-                    enter = slideInVertically(initialOffsetY = { it }, animationSpec = tween(350)) + fadeIn(animationSpec = tween(350)),
-                    exit = slideOutVertically(targetOffsetY = { it }, animationSpec = tween(300)) + fadeOut(animationSpec = tween(300))
+                    enter = slideInVertically(initialOffsetY = { it }, animationSpec = tween(450)) + fadeIn(animationSpec = tween(450)),
+                    exit = slideOutVertically(targetOffsetY = { it }, animationSpec = tween(400)) + fadeOut(animationSpec = tween(400))
                 ) {
                     Surface(
                         modifier = Modifier.fillMaxSize(),
@@ -495,55 +513,47 @@ fun AppleMusicRoot(controller: MediaController) {
                         )
                     }
                 }
+            }
+        }
 
-                // Full-Screen Player Sheet Overlay with Spring Bouncy Slide-Up Transition
-                AnimatedVisibility(
-                    visible = showPlayerSheet,
-                    enter = slideInVertically(
-                        initialOffsetY = { it },
-                        animationSpec = spring(
-                            dampingRatio = Spring.DampingRatioLowBouncy,
-                            stiffness = Spring.StiffnessMediumLow
-                        )
-                    ) + fadeIn(animationSpec = tween(300)),
-                    exit = slideOutVertically(
-                        targetOffsetY = { it },
-                        animationSpec = tween(280)
-                    ) + fadeOut(animationSpec = tween(280))
-                ) {
-                    AppleMusicPlayerSheet(
-                        track = QueueManager.currentTrack ?: (controller.currentMediaItem?.let {
-                            Track(it.mediaId, currentTrackTitle, currentTrackArtist, currentArtworkUri)
-                        }),
-                        isPlaying = isPlaying,
-                        currentPositionMs = currentPosition,
-                        durationMs = totalDuration,
-                        hasPrevious = QueueManager.hasPrevious(),
-                        hasNext = QueueManager.hasNext(),
-                        onClose = { showPlayerSheet = false },
-                        onPlayPause = { if (isPlaying) controller.pause() else controller.play() },
-                        onPrevious = { val prev = QueueManager.moveToPrevious(); if (prev != null) playTrack(prev) },
-                        onNext = { val next = QueueManager.moveToNext(); if (next != null) playTrack(next) },
-                        onSeekTo = { pos -> controller.seekTo(pos); currentPosition = pos },
-                        onTrackSelectFromQueue = { index ->
-                            val qTrack = QueueManager.currentQueue.getOrNull(index)
-                            if (qTrack != null) {
-                                QueueManager.setQueue(QueueManager.currentQueue, index)
-                                playTrack(qTrack)
-                            }
-                        }
-                    )
-                }
+        // Full-Screen Player Sheet Overlay placed at root level to cover entire screen (Mini player & Bottom Nav)
+        val activePlayingTrack = remember(QueueManager.currentIndex, QueueManager.currentTrack, currentTrackTitle, currentTrackArtist, currentArtworkUri) {
+            val qTrack = QueueManager.currentTrack
+            if (qTrack != null) {
+                qTrack.copy(
+                    title = qTrack.title.ifBlank { currentTrackTitle },
+                    artist = qTrack.artist.ifBlank { currentTrackArtist },
+                    thumbnailUrl = qTrack.thumbnailUrl.ifBlank { currentArtworkUri }
+                )
+            } else if (currentTrackTitle.isNotBlank()) {
+                Track(
+                    id = controller.currentMediaItem?.mediaId ?: "active",
+                    title = currentTrackTitle,
+                    artist = currentTrackArtist.ifBlank { "Unknown Artist" },
+                    thumbnailUrl = currentArtworkUri,
+                    durationMs = totalDuration
+                )
+            } else {
+                null
             }
         }
 
         AnimatedVisibility(
             visible = showPlayerSheet,
-            enter = slideInVertically(initialOffsetY = { it }, animationSpec = tween(350)),
-            exit = slideOutVertically(targetOffsetY = { it }, animationSpec = tween(300))
+            enter = slideInVertically(
+                initialOffsetY = { it },
+                animationSpec = spring(
+                    dampingRatio = Spring.DampingRatioNoBouncy,
+                    stiffness = Spring.StiffnessLow
+                )
+            ) + fadeIn(animationSpec = tween(450)),
+            exit = slideOutVertically(
+                targetOffsetY = { it },
+                animationSpec = tween(400)
+            ) + fadeOut(animationSpec = tween(400))
         ) {
             AppleMusicPlayerSheet(
-                track = QueueManager.currentTrack,
+                track = activePlayingTrack,
                 isPlaying = isPlaying,
                 currentPositionMs = currentPosition,
                 durationMs = totalDuration,
@@ -553,15 +563,29 @@ fun AppleMusicRoot(controller: MediaController) {
                 onPlayPause = { if (isPlaying) controller.pause() else controller.play() },
                 onPrevious = { val prev = QueueManager.moveToPrevious(); if (prev != null) playTrack(prev) },
                 onNext = { val next = QueueManager.moveToNext(); if (next != null) playTrack(next) },
-                onSeekTo = { pos: Long ->
-                    controller.seekTo(pos)
-                    currentPosition = pos
-                },
-                onTrackSelectFromQueue = { index: Int ->
-                    QueueManager.setQueue(QueueManager.currentQueue, index)
-                    QueueManager.currentTrack?.let { playTrack(it) }
+                onSeekTo = { pos -> controller.seekTo(pos); currentPosition = pos },
+                onTrackSelectFromQueue = { index ->
+                    val qTrack = QueueManager.currentQueue.getOrNull(index)
+                    if (qTrack != null) {
+                        QueueManager.setQueue(QueueManager.currentQueue, index)
+                        playTrack(qTrack)
+                    }
                 }
             )
         }
     }
+}
+
+private fun getLocalTrackFile(context: Context, track: Track): File? {
+    val fileName = "${track.title} - ${track.artist}.mp3".replace(Regex("[\\\\/:*?\"<>|]"), "")
+    val lyraDir = File(context.getExternalFilesDir(Environment.DIRECTORY_MUSIC), "Lyra")
+    val fileInAppDir = File(lyraDir, fileName)
+    if (fileInAppDir.exists()) return fileInAppDir
+
+    val publicMusicDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MUSIC)
+    val publicLyraDir = File(publicMusicDir, "Lyra")
+    val fileInPublicDir = File(publicLyraDir, fileName)
+    if (fileInPublicDir.exists()) return fileInPublicDir
+
+    return null
 }

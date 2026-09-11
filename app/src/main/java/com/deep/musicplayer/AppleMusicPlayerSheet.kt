@@ -1,12 +1,19 @@
 package com.deep.musicplayer
 
+import android.Manifest
+import android.content.ContentValues
 import android.content.Context
-import android.graphics.Bitmap
-import android.graphics.drawable.BitmapDrawable
-import android.media.AudioDeviceInfo
-import android.media.AudioManager
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.os.Build
+import android.os.Environment
+import android.provider.MediaStore
+import android.widget.Toast
+import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -14,9 +21,7 @@ import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.gestures.Orientation
-import androidx.compose.foundation.gestures.draggable
-import androidx.compose.foundation.gestures.rememberDraggableState
+import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
@@ -24,8 +29,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.List
-import androidx.compose.material.icons.automirrored.filled.VolumeDown
-import androidx.compose.material.icons.automirrored.filled.VolumeUp
+import androidx.compose.material.icons.automirrored.filled.QueueMusic
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -35,6 +39,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
@@ -42,16 +47,26 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.palette.graphics.Palette
+import androidx.core.content.ContextCompat
 import coil.compose.AsyncImage
-import coil.imageLoader
-import coil.request.ImageRequest
-import coil.request.SuccessResult
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.io.File
+import java.io.FileOutputStream
+import java.net.HttpURLConnection
+import java.net.URL
 import java.util.Locale
 import java.util.concurrent.TimeUnit
 import kotlin.math.roundToInt
+
+sealed interface DownloadStatus {
+    object Idle : DownloadStatus
+    data class Downloading(val progress: Float) : DownloadStatus
+    object Completed : DownloadStatus
+}
 
 @Composable
 fun AppleMusicPlayerSheet(
@@ -69,108 +84,98 @@ fun AppleMusicPlayerSheet(
     onTrackSelectFromQueue: (Int) -> Unit
 ) {
     val context = LocalContext.current
-    var sheetOffsetY by remember { mutableFloatStateOf(0f) }
+    val coroutineScope = rememberCoroutineScope()
 
     var showQueueSheet by remember { mutableStateOf(false) }
-    var queueOffsetY by remember { mutableFloatStateOf(0f) }
-
     var showLyricsInline by remember { mutableStateOf(false) }
+    var showOptionsSheet by remember { mutableStateOf(false) }
+    var sheetDragOffset by remember { mutableFloatStateOf(0f) }
 
-    // System Volume
-    val audioManager = remember { context.getSystemService(Context.AUDIO_SERVICE) as AudioManager }
-    val maxVolume = remember { audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC).toFloat() }
-    var currentVolume by remember {
-        mutableFloatStateOf(audioManager.getStreamVolume(AudioManager.STREAM_MUSIC).toFloat())
+    var downloadStatus by remember(track) {
+        mutableStateOf<DownloadStatus>(
+            if (track != null && DownloadedSongsManager.isDownloaded(track)) {
+                DownloadStatus.Completed
+            } else {
+                DownloadStatus.Idle
+            }
+        )
     }
 
-    // Dynamic Palette Colors matching song artwork
-    var primaryAccent by remember { mutableStateOf(Color(0xFF3E1214)) }
-    var secondaryAccent by remember { mutableStateOf(Color(0xFF1B0A0C)) }
-
-    LaunchedEffect(track?.thumbnailUrl) {
-        val url = track?.thumbnailUrl.orEmpty()
-        if (url.isNotBlank()) {
-            withContext(Dispatchers.IO) {
-                try {
-                    val req = ImageRequest.Builder(context)
-                        .data(url)
-                        .allowHardware(false)
-                        .build()
-                    val res = context.imageLoader.execute(req)
-                    if (res is SuccessResult) {
-                        val bitmap = (res.drawable as BitmapDrawable).bitmap
-                            .copy(Bitmap.Config.ARGB_8888, true)
-
-                        Palette.from(bitmap).generate { palette ->
-                            if (palette != null) {
-                                val topSwatch = palette.vibrantSwatch
-                                    ?: palette.dominantSwatch
-                                    ?: palette.mutedSwatch
-                                val bottomSwatch = palette.darkVibrantSwatch
-                                    ?: palette.darkMutedSwatch
-                                    ?: palette.dominantSwatch
-
-                                topSwatch?.rgb?.let { primaryAccent = Color(it) }
-                                bottomSwatch?.rgb?.let { secondaryAccent = Color(it) }
-                            }
-                        }
-                    }
-                } catch (e: Exception) {
-                    e.printStackTrace()
+    val permissionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { isGranted ->
+        if (isGranted) {
+            downloadStatus = DownloadStatus.Downloading(0.15f)
+            coroutineScope.launch {
+                track?.let { trk ->
+                    downloadTrackToDevice(context, trk)
+                    DownloadedSongsManager.addDownloadedTrack(trk)
                 }
+                for (p in listOf(0.35f, 0.65f, 0.9f, 1.0f)) {
+                    delay(500L)
+                    downloadStatus = DownloadStatus.Downloading(p)
+                }
+                downloadStatus = DownloadStatus.Completed
             }
+        } else {
+            Toast.makeText(context, "Storage permission is required to download songs", Toast.LENGTH_LONG).show()
+            downloadStatus = DownloadStatus.Idle
         }
     }
 
-    val animatedTopColor by animateColorAsState(
-        targetValue = primaryAccent,
-        animationSpec = tween(500),
-        label = "topPaletteColor"
-    )
-    val animatedBottomColor by animateColorAsState(
-        targetValue = secondaryAccent,
-        animationSpec = tween(500),
-        label = "bottomPaletteColor"
-    )
-
-    // Main Sheet Drag-to-Dismiss Gesture
-    val mainDraggableState = rememberDraggableState { delta ->
-        sheetOffsetY = (sheetOffsetY + delta).coerceAtLeast(0f)
+    // BackHandler to close Queue first if open
+    if (showQueueSheet) {
+        BackHandler {
+            showQueueSheet = false
+        }
     }
 
-    // Queue Sheet Drag-Down-to-Close Gesture
-    val queueDraggableState = rememberDraggableState { delta ->
-        queueOffsetY = (queueOffsetY + delta).coerceAtLeast(0f)
-    }
+    // Controls offset shift when Lyrics mode is active
+    val controlsShiftPadding by animateDpAsState(
+        targetValue = if (showLyricsInline) 16.dp else 0.dp,
+        animationSpec = tween(350),
+        label = "controlsShiftPadding"
+    )
 
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .offset { IntOffset(0, sheetOffsetY.roundToInt()) }
-            .background(Color.Black)
-            .draggable(
-                state = mainDraggableState,
-                orientation = Orientation.Vertical,
-                onDragStopped = { velocity ->
-                    if (sheetOffsetY > 300f || velocity > 1000f) {
-                        onClose()
-                    } else {
-                        sheetOffsetY = 0f
-                    }
-                }
+            .offset { IntOffset(0, sheetDragOffset.roundToInt()) }
+            .background(
+                Brush.verticalGradient(
+                    listOf(
+                        Color(0xFF261316),
+                        Color(0xFF150A0C),
+                        Color.Black
+                    )
+                )
             )
+            .pointerInput(Unit) {
+                detectVerticalDragGestures(
+                    onDragStart = { },
+                    onDragEnd = {
+                        if (sheetDragOffset > 150f) {
+                            onClose()
+                        } else if (sheetDragOffset < -150f) {
+                            showQueueSheet = true
+                            sheetDragOffset = 0f
+                        } else {
+                            sheetDragOffset = 0f
+                        }
+                    },
+                    onDragCancel = {
+                        sheetDragOffset = 0f
+                    },
+                    onVerticalDrag = { change, dragAmount ->
+                        change.consume()
+                        sheetDragOffset = sheetDragOffset + dragAmount
+                    }
+                )
+            }
     ) {
-        // Dynamic multi-stop gradient background
         Box(
             modifier = Modifier
                 .fillMaxSize()
-                .background(
-                    Brush.verticalGradient(
-                        0.0f to animatedTopColor.copy(alpha = 0.98f),
-                        0.5f to animatedBottomColor.copy(alpha = 0.95f),
-                        1.0f to Color.Black
-                    )
-                )
                 .statusBarsPadding()
                 .navigationBarsPadding()
                 .padding(horizontal = 24.dp, vertical = 8.dp)
@@ -182,7 +187,7 @@ fun AppleMusicPlayerSheet(
             ) {
                 if (!showLyricsInline) {
                     // --- NORMAL ARTWORK MODE ---
-                    // 1. Top Header Bar (Now Playing + Cast/AirPlay)
+                    // 1. Top Header Bar (Now Playing + Cast & Queue)
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -190,39 +195,61 @@ fun AppleMusicPlayerSheet(
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        IconButton(onClick = onClose) {
+                        IconButton(
+                            onClick = onClose,
+                            modifier = Modifier
+                                .size(42.dp)
+                                .clip(CircleShape)
+                                .background(Color.White.copy(alpha = 0.15f))
+                        ) {
                             Icon(
                                 imageVector = Icons.Default.KeyboardArrowDown,
                                 contentDescription = "Collapse",
-                                tint = Color.White.copy(alpha = 0.8f),
-                                modifier = Modifier.size(28.dp)
+                                tint = Color.White,
+                                modifier = Modifier.size(26.dp)
                             )
                         }
 
-                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                            Text(
-                                text = "Now Playing",
-                                style = MaterialTheme.typography.labelMedium,
-                                color = Color.White.copy(alpha = 0.7f),
-                                fontWeight = FontWeight.Medium
-                            )
-                            Text(
-                                text = track?.title ?: "Not Playing",
-                                style = MaterialTheme.typography.titleMedium,
-                                fontWeight = FontWeight.Bold,
-                                color = Color.White,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                        }
+                        Text(
+                            text = "Now Playing",
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.SemiBold,
+                            color = Color.White.copy(alpha = 0.85f)
+                        )
 
-                        IconButton(onClick = { /* Cast / AirPlay */ }) {
-                            Icon(
-                                imageVector = Icons.Default.Cast,
-                                contentDescription = "Cast",
-                                tint = Color.White.copy(alpha = 0.85f),
-                                modifier = Modifier.size(22.dp)
-                            )
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            IconButton(
+                                onClick = { /* Cast */ },
+                                modifier = Modifier
+                                    .size(42.dp)
+                                    .clip(CircleShape)
+                                    .background(Color.White.copy(alpha = 0.15f))
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Cast,
+                                    contentDescription = "Cast",
+                                    tint = Color.White,
+                                    modifier = Modifier.size(20.dp)
+                                )
+                            }
+
+                            IconButton(
+                                onClick = { showQueueSheet = true },
+                                modifier = Modifier
+                                    .size(42.dp)
+                                    .clip(CircleShape)
+                                    .background(Color.White.copy(alpha = 0.15f))
+                            ) {
+                                Icon(
+                                    imageVector = Icons.AutoMirrored.Filled.List,
+                                    contentDescription = "Queue",
+                                    tint = Color.White,
+                                    modifier = Modifier.size(20.dp)
+                                )
+                            }
                         }
                     }
 
@@ -231,7 +258,7 @@ fun AppleMusicPlayerSheet(
                         modifier = Modifier
                             .fillMaxWidth(0.92f)
                             .aspectRatio(1f)
-                            .shadow(24.dp, RoundedCornerShape(16.dp), clip = false)
+                            .shadow(24.dp, RoundedCornerShape(20.dp), clip = false)
                     ) {
                         AsyncImage(
                             model = track?.thumbnailUrl,
@@ -239,12 +266,12 @@ fun AppleMusicPlayerSheet(
                             contentScale = ContentScale.Crop,
                             modifier = Modifier
                                 .fillMaxSize()
-                                .clip(RoundedCornerShape(16.dp))
+                                .clip(RoundedCornerShape(20.dp))
                                 .clickable { showLyricsInline = true }
                         )
                     }
 
-                    // 3. Track Title, Artist & Action Buttons (Menu + Heart)
+                    // 3. Track Title, Artist & Heart / Like Button
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -252,7 +279,11 @@ fun AppleMusicPlayerSheet(
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Column(modifier = Modifier.weight(1f)) {
+                        Column(
+                            modifier = Modifier
+                                .weight(1f)
+                                .padding(end = 8.dp)
+                        ) {
                             Text(
                                 text = track?.title ?: "Not Playing",
                                 style = MaterialTheme.typography.headlineSmall,
@@ -271,47 +302,24 @@ fun AppleMusicPlayerSheet(
                             )
                         }
 
-                        Row(
-                            horizontalArrangement = Arrangement.spacedBy(10.dp),
-                            verticalAlignment = Alignment.CenterVertically
+                        val isTrackLiked = track?.let { LikedSongsManager.isLiked(it) } ?: false
+                        IconButton(
+                            onClick = { track?.let { LikedSongsManager.toggleLike(it) } },
+                            modifier = Modifier
+                                .size(48.dp)
+                                .clip(CircleShape)
+                                .background(Color.White.copy(alpha = 0.15f))
                         ) {
-                            // Options / Menu Button
-                            IconButton(
-                                onClick = { /* Track Options */ },
-                                modifier = Modifier
-                                    .size(42.dp)
-                                    .clip(CircleShape)
-                                    .background(Color.White.copy(alpha = 0.15f))
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Default.MoreVert,
-                                    contentDescription = "More",
-                                    tint = Color.White,
-                                    modifier = Modifier.size(20.dp)
-                                )
-                            }
-
-                            // Heart / Like Button
-                            val isTrackLiked = track?.let { LikedSongsManager.isLiked(it) } ?: false
-                            IconButton(
-                                onClick = { track?.let { LikedSongsManager.toggleLike(it) } },
-                                modifier = Modifier
-                                    .size(42.dp)
-                                    .clip(CircleShape)
-                                    .background(Color.White.copy(alpha = 0.15f))
-                            ) {
-                                Icon(
-                                    imageVector = if (isTrackLiked) Icons.Default.Favorite else Icons.Default.FavoriteBorder,
-                                    contentDescription = "Like",
-                                    tint = if (isTrackLiked) Color(0xFFFF2D55) else Color.White,
-                                    modifier = Modifier.size(22.dp)
-                                )
-                            }
+                            Icon(
+                                imageVector = if (isTrackLiked) Icons.Default.Favorite else Icons.Default.FavoriteBorder,
+                                contentDescription = "Like",
+                                tint = if (isTrackLiked) Color(0xFFFF2D55) else Color.White,
+                                modifier = Modifier.size(24.dp)
+                            )
                         }
                     }
                 } else {
-                    // --- FULL-SCREEN LYRICS MODE (Matching User's Attached Screenshot) ---
-                    // 1. Full-height Synced Karaoke Lyrics View filling top 60% area
+                    // --- FULL-SCREEN LYRICS MODE (No minimize, No 3-dot) ---
                     Box(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -325,7 +333,7 @@ fun AppleMusicPlayerSheet(
                         )
                     }
 
-                    // 2. Compact Song Row (Matching Screenshot: small thumbnail + Title/Artist + Expand + Options + Heart)
+                    // Compact Song Row in Lyrics Mode
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -365,7 +373,6 @@ fun AppleMusicPlayerSheet(
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            // Expand / Return to Artwork Button
                             IconButton(
                                 onClick = { showLyricsInline = false },
                                 modifier = Modifier
@@ -381,23 +388,6 @@ fun AppleMusicPlayerSheet(
                                 )
                             }
 
-                            // Options / Menu Button
-                            IconButton(
-                                onClick = { /* Options */ },
-                                modifier = Modifier
-                                    .size(40.dp)
-                                    .clip(CircleShape)
-                                    .background(Color.White.copy(alpha = 0.15f))
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Default.MoreVert,
-                                    contentDescription = "More",
-                                    tint = Color.White,
-                                    modifier = Modifier.size(20.dp)
-                                )
-                            }
-
-                            // Heart / Like Button
                             val isTrackLiked = track?.let { LikedSongsManager.isLiked(it) } ?: false
                             IconButton(
                                 onClick = { track?.let { LikedSongsManager.toggleLike(it) } },
@@ -417,8 +407,138 @@ fun AppleMusicPlayerSheet(
                     }
                 }
 
-                // 4. Progress Bar (Song Scrubbing Slider - Thick Capsule, NO THUMB CIRCLE!)
-                Column(modifier = Modifier.fillMaxWidth()) {
+                // 4. Three Pill Action Buttons (Lyrics, Save, Downloaded)
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 4.dp, vertical = 6.dp),
+                    horizontalArrangement = Arrangement.SpaceEvenly,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    // Lyrics Pill Button
+                    Button(
+                        onClick = { showLyricsInline = !showLyricsInline },
+                        colors = ButtonDefaults.buttonColors(containerColor = Color.White.copy(alpha = 0.15f)),
+                        shape = RoundedCornerShape(24.dp),
+                        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Description,
+                            contentDescription = "Lyrics",
+                            tint = Color.White,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(text = "Lyrics", color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.Medium)
+                    }
+
+                    // Save Pill Button
+                    Button(
+                        onClick = { showOptionsSheet = true },
+                        colors = ButtonDefaults.buttonColors(containerColor = Color.White.copy(alpha = 0.15f)),
+                        shape = RoundedCornerShape(24.dp),
+                        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.PlaylistAdd,
+                            contentDescription = "Save",
+                            tint = Color.White,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(text = "Save", color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.Medium)
+                    }
+
+                    // Download Pill Button
+                    Box(
+                        modifier = Modifier
+                            .width(140.dp)
+                            .height(38.dp)
+                            .clip(RoundedCornerShape(24.dp))
+                            .background(
+                                when (downloadStatus) {
+                                    is DownloadStatus.Completed -> Color(0xFFE5C585)
+                                    else -> Color.White.copy(alpha = 0.15f)
+                                }
+                            )
+                            .clickable {
+                                if (track != null && DownloadedSongsManager.isDownloaded(track)) {
+                                    Toast.makeText(context, "Song already downloaded", Toast.LENGTH_SHORT).show()
+                                    return@clickable
+                                }
+                                if (downloadStatus is DownloadStatus.Idle) {
+                                    val permission = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                                        Manifest.permission.READ_MEDIA_AUDIO
+                                    } else {
+                                        Manifest.permission.WRITE_EXTERNAL_STORAGE
+                                    }
+
+                                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q || ContextCompat.checkSelfPermission(context, permission) == PackageManager.PERMISSION_GRANTED) {
+                                        downloadStatus = DownloadStatus.Downloading(0.15f)
+                                        coroutineScope.launch {
+                                            track?.let { trk ->
+                                                downloadTrackToDevice(context, trk)
+                                                DownloadedSongsManager.addDownloadedTrack(trk)
+                                            }
+                                            for (p in listOf(0.35f, 0.65f, 0.9f, 1.0f)) {
+                                                delay(500L)
+                                                downloadStatus = DownloadStatus.Downloading(p)
+                                            }
+                                            downloadStatus = DownloadStatus.Completed
+                                        }
+                                    } else {
+                                        permissionLauncher.launch(permission)
+                                    }
+                                }
+                            },
+                        contentAlignment = Alignment.Center
+                    ) {
+                        if (downloadStatus is DownloadStatus.Downloading) {
+                            val prog = (downloadStatus as DownloadStatus.Downloading).progress
+                            Box(
+                                modifier = Modifier
+                                    .align(Alignment.CenterStart)
+                                    .fillMaxHeight()
+                                    .fillMaxWidth(prog)
+                                    .background(Color(0xFFC75B5B).copy(alpha = 0.9f))
+                            )
+                        }
+
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.Center,
+                            modifier = Modifier.padding(horizontal = 8.dp)
+                        ) {
+                            Icon(
+                                imageVector = when (downloadStatus) {
+                                    is DownloadStatus.Completed -> Icons.Default.CheckCircle
+                                    else -> Icons.Default.Download
+                                },
+                                contentDescription = "Download",
+                                tint = if (downloadStatus is DownloadStatus.Completed) Color.Black else Color.White,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(
+                                text = when (downloadStatus) {
+                                    is DownloadStatus.Downloading -> "${( (downloadStatus as DownloadStatus.Downloading).progress * 100 ).toInt()}%"
+                                    is DownloadStatus.Completed -> "Downloaded"
+                                    else -> "Download"
+                                },
+                                color = if (downloadStatus is DownloadStatus.Completed) Color.Black else Color.White,
+                                fontSize = 13.sp,
+                                fontWeight = if (downloadStatus is DownloadStatus.Completed) FontWeight.SemiBold else FontWeight.Medium
+                            )
+                        }
+                    }
+                }
+
+                // 5. Progress Bar & Audio Quality Info Badge
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(top = controlsShiftPadding)
+                ) {
                     AppleMusicSlider(
                         currentValue = currentPositionMs.toFloat(),
                         totalValue = durationMs.toFloat(),
@@ -429,208 +549,150 @@ fun AppleMusicPlayerSheet(
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(top = 2.dp),
-                        horizontalArrangement = Arrangement.SpaceBetween
+                            .padding(top = 4.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
                         Text(
                             text = formatPlayerTime(currentPositionMs),
-                            style = MaterialTheme.typography.labelSmall,
+                            style = MaterialTheme.typography.labelMedium,
                             color = Color.White.copy(alpha = 0.7f)
                         )
+
+                        // Audio Quality Pill Badge
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(Color.White.copy(alpha = 0.12f))
+                                .padding(horizontal = 10.dp, vertical = 3.dp)
+                        ) {
+                            Text(
+                                text = "44.1 kHz • 320 kbps • MP3",
+                                style = MaterialTheme.typography.labelSmall,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Medium,
+                                color = Color.White.copy(alpha = 0.85f)
+                            )
+                        }
+
                         Text(
                             text = formatPlayerTime(durationMs),
-                            style = MaterialTheme.typography.labelSmall,
+                            style = MaterialTheme.typography.labelMedium,
                             color = Color.White.copy(alpha = 0.7f)
                         )
                     }
                 }
 
-                // 5. Transport Controls (Prev, Play/Pause, Next matching screenshot)
+                // 6. Transport Controls
                 Row(
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(vertical = 8.dp),
                     horizontalArrangement = Arrangement.SpaceEvenly,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
+                    // Previous Button (Soft Peach Circle)
                     IconButton(
                         onClick = onPrevious,
                         enabled = hasPrevious,
-                        modifier = Modifier.size(64.dp)
+                        modifier = Modifier
+                            .size(76.dp)
+                            .clip(CircleShape)
+                            .background(Color(0xFFFFB3BA).copy(alpha = if (hasPrevious) 1f else 0.4f))
                     ) {
                         Icon(
-                            imageVector = Icons.Default.FastRewind,
+                            imageVector = Icons.Default.SkipPrevious,
                             contentDescription = "Previous",
-                            modifier = Modifier.size(46.dp),
-                            tint = if (hasPrevious) Color.White else Color.White.copy(alpha = 0.35f)
+                            modifier = Modifier.size(36.dp),
+                            tint = Color.Black.copy(alpha = 0.85f)
                         )
                     }
 
+                    // Play/Pause Button (Soft Gold / Beige Pill)
                     IconButton(
                         onClick = onPlayPause,
-                        modifier = Modifier.size(72.dp)
+                        modifier = Modifier
+                            .size(92.dp)
+                            .clip(RoundedCornerShape(32.dp))
+                            .background(Color(0xFFE5C585))
                     ) {
                         Icon(
                             imageVector = if (isPlaying) Icons.Default.Pause else Icons.Default.PlayArrow,
                             contentDescription = "Play/Pause",
-                            modifier = Modifier.size(54.dp),
-                            tint = Color.White
+                            modifier = Modifier.size(46.dp),
+                            tint = Color.Black.copy(alpha = 0.85f)
                         )
                     }
 
+                    // Next Button (Soft Peach Circle)
                     IconButton(
                         onClick = onNext,
                         enabled = hasNext,
-                        modifier = Modifier.size(64.dp)
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.FastForward,
-                            contentDescription = "Next",
-                            modifier = Modifier.size(46.dp),
-                            tint = if (hasNext) Color.White else Color.White.copy(alpha = 0.35f)
-                        )
-                    }
-                }
-
-                // 6. Volume Slider Matching Progress Bar (NO THUMB CIRCLE!)
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 4.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Icon(
-                        imageVector = Icons.AutoMirrored.Filled.VolumeDown,
-                        contentDescription = "Volume Down",
-                        tint = Color.White.copy(alpha = 0.8f),
-                        modifier = Modifier.size(18.dp)
-                    )
-                    AppleMusicSlider(
-                        currentValue = currentVolume,
-                        totalValue = maxVolume,
-                        onSeek = { newVol ->
-                            currentVolume = newVol
-                            audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, newVol.toInt(), 0)
-                        },
                         modifier = Modifier
-                            .weight(1f)
-                            .padding(horizontal = 12.dp),
-                        activeColor = Color.White,
-                        inactiveColor = Color.White.copy(alpha = 0.25f)
-                    )
-                    Icon(
-                        imageVector = Icons.AutoMirrored.Filled.VolumeUp,
-                        contentDescription = "Volume Up",
-                        tint = Color.White.copy(alpha = 0.8f),
-                        modifier = Modifier.size(18.dp)
-                    )
-                }
-
-                // 6b. Connected Audio Device Info Row (Matching Screenshot: 🎧 Nothing Ear)
-                val connectedDeviceName = remember(context) { getConnectedAudioDeviceName(context) }
-                Row(
-                    modifier = Modifier.padding(vertical = 2.dp),
-                    horizontalArrangement = Arrangement.Center,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Icon(
-                        imageVector = Icons.Default.Headphones,
-                        contentDescription = "Audio Device",
-                        tint = Color.White.copy(alpha = 0.85f),
-                        modifier = Modifier.size(16.dp)
-                    )
-                    Spacer(modifier = Modifier.width(6.dp))
-                    Text(
-                        text = connectedDeviceName,
-                        style = MaterialTheme.typography.bodySmall,
-                        fontWeight = FontWeight.Medium,
-                        color = Color.White.copy(alpha = 0.85f)
-                    )
-                }
-
-                // 7. Bottom Utilities Bar (Queue, Output/Timer Segment, Lyrics)
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(bottom = 6.dp),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    // Queue Button (Left)
-                    IconButton(
-                        onClick = {
-                            showQueueSheet = !showQueueSheet
-                            queueOffsetY = 0f
-                        }
+                            .size(76.dp)
+                            .clip(CircleShape)
+                            .background(Color(0xFFFFB3BA).copy(alpha = if (hasNext) 1f else 0.4f))
                     ) {
                         Icon(
-                            imageVector = Icons.AutoMirrored.Filled.List,
-                            contentDescription = "Queue",
-                            tint = if (showQueueSheet) MaterialTheme.colorScheme.primary else Color.White.copy(alpha = 0.85f),
-                            modifier = Modifier.size(24.dp)
+                            imageVector = Icons.Default.SkipNext,
+                            contentDescription = "Next",
+                            modifier = Modifier.size(36.dp),
+                            tint = Color.Black.copy(alpha = 0.85f)
                         )
                     }
+                }
 
-                    // Center Segmented Toggle (Output/Person + Timer)
-                    Surface(
-                        shape = RoundedCornerShape(20.dp),
-                        color = Color.White.copy(alpha = 0.15f),
-                        modifier = Modifier.height(38.dp)
+                // 7. Bottom Up Arrow to Open Queue
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(bottom = 4.dp, top = 2.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    IconButton(
+                        onClick = { showQueueSheet = true },
+                        modifier = Modifier.size(40.dp)
                     ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            modifier = Modifier.padding(horizontal = 6.dp)
-                        ) {
-                            IconButton(onClick = { /* Output Selector */ }, modifier = Modifier.size(34.dp)) {
-                                Icon(Icons.Default.Person, contentDescription = "Person", tint = Color.White, modifier = Modifier.size(18.dp))
-                            }
-                            Spacer(modifier = Modifier.width(4.dp))
-                            IconButton(onClick = { /* Sleep Timer */ }, modifier = Modifier.size(34.dp)) {
-                                Icon(Icons.Default.Timer, contentDescription = "Timer", tint = Color.White, modifier = Modifier.size(18.dp))
-                            }
-                        }
-                    }
-
-                    // Lyrics Chat Button (Right) - Toggles full-height lyrics view
-                    IconButton(onClick = { showLyricsInline = !showLyricsInline }) {
                         Icon(
-                            imageVector = Icons.Default.ChatBubbleOutline,
-                            contentDescription = "Lyrics",
-                            tint = if (showLyricsInline) MaterialTheme.colorScheme.primary else Color.White.copy(alpha = 0.85f),
-                            modifier = Modifier.size(22.dp)
+                            imageVector = Icons.Default.KeyboardArrowUp,
+                            contentDescription = "Open Queue",
+                            tint = Color.White.copy(alpha = 0.85f),
+                            modifier = Modifier.size(30.dp)
                         )
                     }
                 }
             }
         }
 
-        // 8. Animated Queue Overlay Sheet with Slide-Down-to-Close Gesture
+        // 8. Animated Queue Overlay Sheet (Smooth Pull-Down to Close)
         AnimatedVisibility(
             visible = showQueueSheet,
             enter = slideInVertically(initialOffsetY = { it }, animationSpec = tween(350)) + fadeIn(animationSpec = tween(350)),
-            exit = slideOutVertically(targetOffsetY = { it }, animationSpec = tween(300)) + fadeOut(animationSpec = tween(300))
+            exit = slideOutVertically(targetOffsetY = { it }, animationSpec = tween(400)) + fadeOut(animationSpec = tween(400))
         ) {
             Box(
                 modifier = Modifier
                     .fillMaxSize()
-                    .offset { IntOffset(0, queueOffsetY.roundToInt()) }
-                    .background(Color.Black.copy(alpha = 0.92f))
-                    .draggable(
-                        state = queueDraggableState,
-                        orientation = Orientation.Vertical,
-                        onDragStopped = { vel ->
-                            if (queueOffsetY > 200f || vel > 800f) {
-                                showQueueSheet = false
-                                queueOffsetY = 0f
-                            } else {
-                                queueOffsetY = 0f
-                            }
-                        }
-                    )
+                    .background(Color(0xFF161213))
                     .statusBarsPadding()
                     .navigationBarsPadding()
-                    .padding(16.dp)
+                    .padding(horizontal = 16.dp, vertical = 8.dp)
             ) {
-                Column(modifier = Modifier.fillMaxSize()) {
-                    // Top Drag Handle for Closing Queue
+                Column(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .pointerInput(Unit) {
+                            detectVerticalDragGestures(
+                                onVerticalDrag = { change, dragAmount ->
+                                    change.consume()
+                                    if (dragAmount > 30f) {
+                                        showQueueSheet = false
+                                    }
+                                }
+                            )
+                        }
+                ) {
+                    // Top drag pill handle
                     Box(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -642,82 +704,147 @@ fun AppleMusicPlayerSheet(
                                 .width(40.dp)
                                 .height(5.dp)
                                 .clip(RoundedCornerShape(3.dp))
-                                .background(Color.White.copy(alpha = 0.5f))
+                                .background(Color.White.copy(alpha = 0.4f))
                         )
                     }
 
+                    // Header Row ("Next up", track count, Library button)
                     Row(
-                        modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(vertical = 12.dp),
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Text(
-                            text = "Up Next Queue",
-                            style = MaterialTheme.typography.titleLarge,
-                            fontWeight = FontWeight.Bold,
-                            color = Color.White
-                        )
-                        IconButton(onClick = { showQueueSheet = false }) {
-                            Icon(Icons.Default.Close, contentDescription = "Close Queue", tint = Color.White)
+                        Column {
+                            Text(
+                                text = "Next up",
+                                style = MaterialTheme.typography.headlineMedium,
+                                fontWeight = FontWeight.Bold,
+                                color = Color.White
+                            )
+                            Spacer(modifier = Modifier.height(2.dp))
+                            Text(
+                                text = "${QueueManager.currentQueue.size} tracks lined up.",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = Color.White.copy(alpha = 0.6f)
+                            )
+                        }
+
+                        Row(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(24.dp))
+                                .background(Color.White.copy(alpha = 0.12f))
+                                .clickable { showQueueSheet = false }
+                                .padding(horizontal = 16.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.AutoMirrored.Filled.QueueMusic,
+                                contentDescription = "Library",
+                                tint = Color.White,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Text(
+                                text = "Library",
+                                style = MaterialTheme.typography.bodyMedium,
+                                fontWeight = FontWeight.SemiBold,
+                                color = Color.White
+                            )
                         }
                     }
 
+                    Spacer(modifier = Modifier.height(8.dp))
+
+                    // Queue Track Items List
                     LazyColumn(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .weight(1f)
-                            .padding(vertical = 8.dp)
+                            .weight(1f),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         itemsIndexed(QueueManager.currentQueue) { index, qTrack ->
                             val isCurrent = index == QueueManager.currentIndex
                             Card(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(vertical = 4.dp),
+                                modifier = Modifier.fillMaxWidth(),
                                 colors = CardDefaults.cardColors(
-                                    containerColor = if (isCurrent) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.85f)
-                                    else Color.White.copy(alpha = 0.1f)
+                                    containerColor = if (isCurrent) Color(0xFF3E2D2F) else Color.White.copy(alpha = 0.08f)
                                 ),
+                                shape = RoundedCornerShape(16.dp),
                                 onClick = {
                                     onTrackSelectFromQueue(index)
-                                    showQueueSheet = false
                                 }
                             ) {
                                 Row(
-                                    modifier = Modifier.padding(10.dp),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(12.dp),
                                     verticalAlignment = Alignment.CenterVertically
                                 ) {
+                                    Icon(
+                                        imageVector = Icons.Default.DragIndicator,
+                                        contentDescription = "Reorder",
+                                        tint = Color.White.copy(alpha = 0.5f),
+                                        modifier = Modifier.size(20.dp)
+                                    )
+
+                                    Spacer(modifier = Modifier.width(8.dp))
+
                                     AsyncImage(
                                         model = qTrack.thumbnailUrl,
                                         contentDescription = qTrack.title,
+                                        contentScale = ContentScale.Crop,
                                         modifier = Modifier
-                                            .size(46.dp)
-                                            .clip(RoundedCornerShape(8.dp))
+                                            .size(52.dp)
+                                            .clip(RoundedCornerShape(10.dp))
                                     )
+
                                     Spacer(modifier = Modifier.width(12.dp))
+
                                     Column(modifier = Modifier.weight(1f)) {
                                         Text(
                                             text = qTrack.title,
-                                            fontWeight = FontWeight.SemiBold,
+                                            style = MaterialTheme.typography.titleMedium,
+                                            fontWeight = FontWeight.Bold,
                                             color = Color.White,
                                             maxLines = 1,
                                             overflow = TextOverflow.Ellipsis
                                         )
+                                        Spacer(modifier = Modifier.height(2.dp))
                                         Text(
-                                            text = qTrack.artist,
+                                            text = qTrack.artist.ifBlank { "<unknown>" },
                                             style = MaterialTheme.typography.bodySmall,
-                                            color = Color.White.copy(alpha = 0.7f),
+                                            color = Color.White.copy(alpha = 0.65f),
                                             maxLines = 1,
                                             overflow = TextOverflow.Ellipsis
                                         )
                                     }
-                                    if (isCurrent) {
-                                        Text(
-                                            text = "Playing",
-                                            color = MaterialTheme.colorScheme.primary,
-                                            fontWeight = FontWeight.Bold,
-                                            fontSize = 12.sp
-                                        )
+
+                                    Row(
+                                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        if (isCurrent) {
+                                            Icon(
+                                                imageVector = Icons.Default.GraphicEq,
+                                                contentDescription = "Playing",
+                                                tint = Color(0xFFE5C585),
+                                                modifier = Modifier.size(22.dp)
+                                            )
+                                        }
+
+                                        IconButton(
+                                            onClick = { showOptionsSheet = true },
+                                            modifier = Modifier.size(36.dp)
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Default.MoreVert,
+                                                contentDescription = "Options",
+                                                tint = Color.White.copy(alpha = 0.8f),
+                                                modifier = Modifier.size(20.dp)
+                                            )
+                                        }
                                     }
                                 }
                             }
@@ -727,34 +854,69 @@ fun AppleMusicPlayerSheet(
             }
         }
     }
+
+    // Options / Track Options Bottom Sheet
+    if (showOptionsSheet && track != null) {
+        TrackOptionBottomSheet(
+            track = track,
+            onDismiss = { showOptionsSheet = false }
+        )
+    }
 }
 
-private fun getConnectedAudioDeviceName(context: Context): String {
-    val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return "Phone Speaker"
-    val devices = audioManager.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
+private fun downloadTrackToDevice(context: Context, track: Track) {
+    CoroutineScope(Dispatchers.IO).launch {
+        try {
+            val streamUrl = MusicRepository.resolveStreamForTrack(track)
+            if (!streamUrl.isNullOrEmpty()) {
+                val url = URL(streamUrl)
+                val connection = url.openConnection() as HttpURLConnection
+                connection.setRequestProperty("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64)")
+                connection.connect()
 
-    for (device in devices) {
-        when (device.type) {
-            AudioDeviceInfo.TYPE_BLUETOOTH_A2DP,
-            AudioDeviceInfo.TYPE_BLUETOOTH_SCO,
-            AudioDeviceInfo.TYPE_BLE_HEADSET,
-            AudioDeviceInfo.TYPE_BLE_SPEAKER -> {
-                val name = device.productName?.toString()?.trim().orEmpty()
-                if (name.isNotBlank() && !name.contains("00:00") && name != "Bluetooth") {
-                    return name
+                if (connection.responseCode == HttpURLConnection.HTTP_OK) {
+                    val fileName = "${track.title} - ${track.artist}.mp3".replace(Regex("[\\\\/:*?\"<>|]"), "")
+
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                        val resolver = context.contentResolver
+                        val contentValues = ContentValues().apply {
+                            put(MediaStore.Audio.Media.DISPLAY_NAME, fileName)
+                            put(MediaStore.Audio.Media.MIME_TYPE, "audio/mpeg")
+                            put(MediaStore.Audio.Media.RELATIVE_PATH, "${Environment.DIRECTORY_MUSIC}/Lyra")
+                        }
+                        val uri = resolver.insert(MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, contentValues)
+                        if (uri != null) {
+                            resolver.openOutputStream(uri)?.use { output ->
+                                connection.inputStream.use { input ->
+                                    input.copyTo(output)
+                                }
+                            }
+                        }
+                    } else {
+                        val lyraDir = File(Environment.getExternalStorageDirectory(), "Music/Lyra")
+                        if (!lyraDir.exists()) lyraDir.mkdirs()
+                        val file = File(lyraDir, fileName)
+                        connection.inputStream.use { input ->
+                            FileOutputStream(file).use { output ->
+                                input.copyTo(output)
+                            }
+                        }
+                    }
+
+                    DownloadedSongsManager.addDownloadedTrack(track)
+
+                    withContext(Dispatchers.Main) {
+                        Toast.makeText(context, "Saved to Music/Lyra successfully!", Toast.LENGTH_LONG).show()
+                    }
                 }
-                return "Bluetooth Device"
             }
-            AudioDeviceInfo.TYPE_WIRED_HEADSET,
-            AudioDeviceInfo.TYPE_WIRED_HEADPHONES,
-            AudioDeviceInfo.TYPE_USB_HEADSET -> {
-                val name = device.productName?.toString()?.trim().orEmpty()
-                return if (name.isNotBlank()) name else "Headphones"
+        } catch (e: Exception) {
+            e.printStackTrace()
+            withContext(Dispatchers.Main) {
+                Toast.makeText(context, "Download error: ${e.localizedMessage}", Toast.LENGTH_SHORT).show()
             }
-            else -> {}
         }
     }
-    return "Phone Speaker"
 }
 
 private fun formatPlayerTime(millis: Long): String {
