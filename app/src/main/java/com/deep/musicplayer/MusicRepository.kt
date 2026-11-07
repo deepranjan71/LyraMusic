@@ -2,6 +2,10 @@ package com.deep.musicplayer
 
 import android.util.Base64
 import android.util.Log
+import com.deep.musicplayer.YouTubeRepository
+import com.deep.musicplayer.data.innertube.InnerTubeEngine
+import com.deep.musicplayer.data.innertube.InnerTubeShelf
+import com.deep.musicplayer.data.innertube.ParsedArtistPage
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
@@ -31,140 +35,227 @@ object MusicRepository {
 
     // 1. Dynamic Trending & Recommended Songs for Home Screen
     suspend fun getTrendingTracks(): List<Track> = withContext(Dispatchers.IO) {
-        val url = "https://www.jiosaavn.com/api.php?__call=content.getTrending&api_version=4&_format=json&_marker=0&ctx=android"
-        val tracks = fetchTracksFromApi(url, "trending").toMutableList()
-
-        // Rotating topics for dynamic freshness on every launch
         val rotatingQueries = listOf(
-            "Latest Hits 2025",
-            "Top Hindi Songs 2025",
+            "Latest Hits 2026",
+            "Top Hindi Songs 2026",
             "Global Pop Hits",
             "Punjabi Top 20",
-            "Romantic Songs 2025",
+            "Romantic Songs 2026",
             "LoFi Chill Beats",
             "Party Dance Hits",
             "Arijit Singh Hits",
-            "Trending English 2025",
+            "Trending English 2026",
             "Bollywood Romance"
         )
         val selectedQuery = rotatingQueries.random()
         val freshResults = search(selectedQuery)
+        if (freshResults.isNotEmpty()) return@withContext freshResults.distinctBy { it.id }.take(25)
 
-        // Combine trending tracks with fresh query results & shuffle
-        val combined = (tracks + freshResults).distinctBy { it.id }.shuffled()
-        if (combined.isNotEmpty()) return@withContext combined.take(25)
-
-        // Fallback
-        val fallback = search("Top Hits 2025")
-        if (fallback.isNotEmpty()) fallback else search("Arijit Singh Hits")
+        search("Top Hits 2026")
     }
 
     // 2. Featured Albums & Top Playlists for Home Carousel
     suspend fun getFeaturedAlbums(): List<Album> = withContext(Dispatchers.IO) {
-        val url = "https://www.jiosaavn.com/api.php?__call=content.getFeaturedPlaylists&fetch_from_serialized_files=true&p=1&n=20&_format=json&_marker=0&ctx=android"
-        val request = Request.Builder()
-            .url(url)
-            .addHeader("User-Agent", USER_AGENT)
-            .addHeader("Accept", "application/json, text/plain, */*")
-            .build()
+        val ytAlbums = YouTubeRepository.fetchInnerTubePlaylists("Charts")
+        val chartAlbums = getRealtimeYouTubeCharts()
+        val combined = (ytAlbums + chartAlbums).distinctBy { it.id }
+        if (combined.isNotEmpty()) return@withContext combined.take(20)
 
-        val albums = mutableListOf<Album>()
-        try {
-            val response = client.newCall(request).execute()
-            val raw: String = response.body?.string().orEmpty()
-            val cleanJson = cleanApiResponse(raw)
-            if (cleanJson.isNotBlank()) {
-                val json = JSONObject(cleanJson)
-                val list = json.optJSONArray("data")
-                    ?: json.optJSONArray("list")
-                    ?: json.optJSONArray("playlists")
-                    ?: JSONArray()
+        getRealtimeYouTubeCharts()
+    }
 
-                for (i in 0 until list.length()) {
-                    val item = list.getJSONObject(i)
-                    val id = item.optString("id").ifBlank { item.optString("listid") }
-                    val title = cleanText(item.optString("title").ifBlank { item.optString("name") })
-                    val subtitle = cleanText(item.optString("subtitle").ifBlank { item.optString("header_desc") })
-                    val image = cleanImageUrl(item.optString("image"))
+    // Official Real-Time YouTube Music Top Charts
+    // Fetches live data to completely replace the Unsplash stock images
+    // Now rotates through multiple dynamic chart browse IDs to always pick up new playlists
+    suspend fun getRealtimeYouTubeCharts(): List<Album> = withContext(Dispatchers.IO) {
+        val chartIds = listOf(
+            "PL4fGSI1pDJn3-u4DAxMCEb3Rfc9vI549S", // Global Top 100
+            "PL4fGSI1pDJn6O1LS0XSdF3RyO0T_L8371", // Top 100 Global Music Videos
+            "PL4fGSI1pDJn5kI81J1FZ195F088365431", // US Top 100 Hits
+            "RDCLAK5uy_kmPRB2xB29x96a0D_j80_Z61Y2G" // Today's Biggest Hits
+        ) + HomeCache.DYNAMIC_CHART_BROWSE_IDS
 
-                    if (id.isNotBlank() && title.isNotBlank()) {
-                        albums.add(
-                            Album(
-                                id = id,
-                                title = title,
-                                artist = subtitle.ifBlank { "Various Artists" },
-                                coverUrl = image,
-                                year = item.optString("year")
-                            )
-                        )
-                    }
-                }
-            }
-        } catch (e: Exception) {
-            Log.e(TAG, "getFeaturedAlbums error: ${e.message}")
+        val deferredAlbums = chartIds.map { id ->
+            async { YouTubeRepository.getPlaylistDetails("yt_pl_$id") }
         }
 
-        if (albums.isNotEmpty()) {
-            return@withContext albums.shuffled()
+        deferredAlbums.mapNotNull { it.await() }
+    }
+
+    // Fresh chart playlists (new releases + trending) - always fetch latest from YouTube
+    suspend fun getTrendingYouTubePlaylists(category: String? = null): List<Album> = withContext(Dispatchers.IO) {
+        val freshCharts = try { getRealtimeYouTubeCharts() } catch (_: Exception) { emptyList<Album>() }
+
+        val trendingPlaylists = when (category?.lowercase()) {
+            "new releases", "newreleases" -> listOf(
+                InnerTubeShelf(
+                    title = "New Releases",
+                    tracks = emptyList(),
+                    playlists = HomeCache.fetchTrendingPlaylistsForCategory("New Releases", "Today's Global Hits 2025 YouTube Music")
+                        ?: emptyList()
+                )
+            )
+            null -> listOf(
+                InnerTubeShelf(
+                    title = "Trending Now",
+                    tracks = emptyList(),
+                    playlists = HomeCache.fetchTrendingPlaylistsForCategory("Trending", "Today's Global Hits 2025 YouTube Music")
+                        ?: emptyList()
+                )
+            )
+            else -> emptyList()
+        }
+
+        (freshCharts + trendingPlaylists.flatMap { it.playlists }).distinctBy { it.id }.take(20)
+    }
+
+    // 3. Search Tracks (100% Pure YouTube Music InnerTube Search)
+    suspend fun search(query: String): List<Track> = withContext(Dispatchers.IO) {
+        if (query.isBlank()) return@withContext emptyList()
+        val qTrim = query.trim()
+        try {
+            val tracks = InnerTubeEngine.searchArtistOfficialTracks(qTrim)
+            if (tracks.isNotEmpty()) return@withContext tracks
+        } catch (e: Exception) {
+            Log.w(TAG, "YouTube primary search error: ${e.message}")
         }
         emptyList()
     }
 
-    // 3. Search Tracks
-    suspend fun search(query: String): List<Track> = withContext(Dispatchers.IO) {
-        if (query.isBlank()) return@withContext emptyList()
-        val encodedQuery = URLEncoder.encode(query.trim(), StandardCharsets.UTF_8.toString())
-        val url = "https://www.jiosaavn.com/api.php?__call=search.getResults&_format=json&_marker=0&api_version=4&p=1&n=25&q=$encodedQuery&ctx=android"
-        fetchTracksFromApi(url, "results")
-    }
+    // Direct Search
+    suspend fun searchSaavnOnly(query: String): List<Track> = search(query)
 
-    // 3b. Ultra-Fast Parallel Multi-Category Search (Tracks + Albums + Playlists)
+    // 3b. Ultra-Fast Parallel Multi-Category Search (Tracks + Playlists + Artists)
     suspend fun searchRich(query: String): RichSearchResult = coroutineScope {
         if (query.isBlank()) return@coroutineScope RichSearchResult()
-        val encodedQuery = URLEncoder.encode(query.trim(), StandardCharsets.UTF_8.toString())
 
-        val tracksUrl = "https://www.jiosaavn.com/api.php?__call=search.getResults&_format=json&_marker=0&api_version=4&p=1&n=20&q=$encodedQuery&ctx=android"
-        val albumsUrl = "https://www.jiosaavn.com/api.php?__call=search.getAlbumResults&_format=json&_marker=0&api_version=4&p=1&n=10&q=$encodedQuery&ctx=android"
-        val playlistsUrl = "https://www.jiosaavn.com/api.php?__call=search.getPlaylistResults&_format=json&_marker=0&api_version=4&p=1&n=10&q=$encodedQuery&ctx=android"
-
-        val tracksDeferred = async(Dispatchers.IO) { fetchTracksFromApi(tracksUrl, "results") }
-        val albumsDeferred = async(Dispatchers.IO) { fetchAlbumsFromApi(albumsUrl) }
-        val playlistsDeferred = async(Dispatchers.IO) { fetchAlbumsFromApi(playlistsUrl) }
+        val tracksDeferred = async(Dispatchers.IO) { search(query) }
+        val playlistsDeferred = async(Dispatchers.IO) { YouTubeRepository.searchPlaylists(query) }
 
         val tracks = tracksDeferred.await()
-        val albums = albumsDeferred.await()
         val playlists = playlistsDeferred.await()
 
-        RichSearchResult(tracks, albums, playlists)
+        val derivedArtists = tracks
+            .map { trk -> trk.artist.split(",", "&", "feat.", "ft.", "With").firstOrNull()?.trim().orEmpty() }
+            .filter { it.isNotBlank() && it != "Unknown Artist" && it != "Various Artists" }
+            .distinct()
+            .take(8)
+            .map { name ->
+                val matchedTrack = tracks.firstOrNull { trk -> trk.artist.contains(name, ignoreCase = true) }
+                Artist(
+                    id = "artist_${name.hashCode()}",
+                    name = name,
+                    imageUrl = matchedTrack?.thumbnailUrl.orEmpty()
+                )
+            }
+
+        RichSearchResult(tracks, emptyList(), playlists, derivedArtists)
     }
 
-    // 3c. Get Full Artist Catalog (Top Songs + ALL Albums & Singles + Biography)
+    suspend fun getArtistPageByNameOrId(artistName: String, artistId: String = ""): ParsedArtistPage? = coroutineScope {
+        var channelId = artistId.removePrefix("yt_artist_").removePrefix("yt_").removePrefix("artist_")
+        if (channelId.isBlank() || (!channelId.startsWith("UC") && !channelId.startsWith("FE"))) {
+            val found = InnerTubeEngine.searchArtists(artistName).firstOrNull()
+            if (found != null) {
+                channelId = found.browseId
+            }
+        }
+        if (channelId.isNotBlank()) {
+            val page = InnerTubeEngine.getArtistPage(channelId)
+            if (page != null && (page.topSongs.isNotEmpty() || page.albums.isNotEmpty())) {
+                return@coroutineScope page
+            }
+        }
+        null
+    }
+
+    // 3c. Get Full Artist Catalog via YouTube Music
     suspend fun getArtistCatalog(artistName: String): ArtistCatalog = coroutineScope {
         if (artistName.isBlank()) return@coroutineScope ArtistCatalog()
-        val encoded = URLEncoder.encode(artistName.trim(), StandardCharsets.UTF_8.toString())
 
-        val searchArtistUrl = "https://www.jiosaavn.com/api.php?__call=search.getArtistResults&_format=json&_marker=0&api_version=4&p=1&n=1&q=$encoded&ctx=android"
-        val albumsSearchUrl = "https://www.jiosaavn.com/api.php?__call=search.getAlbumResults&_format=json&_marker=0&api_version=4&p=1&n=20&q=$encoded&ctx=android"
+        val qClean = artistName.trim()
+        val songsDeferred = async(Dispatchers.IO) { search(qClean) }
+        val albumsDeferred = async(Dispatchers.IO) { InnerTubeEngine.searchExactAlbum(qClean) }
+        val singlesDeferred = async(Dispatchers.IO) { InnerTubeEngine.searchExactAlbum("$qClean Single") }
+        val featuredDeferred = async(Dispatchers.IO) { YouTubeRepository.searchPlaylists("Presenting $qClean") + YouTubeRepository.searchPlaylists("$qClean Hits") }
+        val playlistsDeferred = async(Dispatchers.IO) { YouTubeRepository.searchPlaylists("Playlist $qClean") }
+        val similarArtistsDeferred = async(Dispatchers.IO) { InnerTubeEngine.searchArtists(qClean) }
 
-        val searchArtistDeferred = async(Dispatchers.IO) { fetchArtistInfo(searchArtistUrl) }
-        val albumsDeferred = async(Dispatchers.IO) { fetchAlbumsFromApi(albumsSearchUrl) }
+        val songs = songsDeferred.await()
+            .distinctBy { trk -> trk.title.lowercase().replace(Regex("[^a-z0-9]"), "") }
 
-        val (artistId, initialBio) = searchArtistDeferred.await()
-        var bioText = initialBio
+        val rawAlbums = albumsDeferred.await()
 
-        val queryParam = if (artistId.isNotBlank()) "artistId=$artistId" else "artist_name=$encoded"
-        val pageUrl = "https://www.jiosaavn.com/api.php?__call=artist.getArtistPageDetails&_format=json&_marker=0&api_version=4&ctx=android&$queryParam"
+        val yearRegex = Regex("\\b(19\\d{2}|20\\d{2})\\b")
+        val sortedAlbums = rawAlbums
+            .distinctBy { album -> album.title.lowercase().replace(Regex("[^a-z0-9]"), "") }
+            .sortedByDescending { album ->
+                yearRegex.find(album.year.ifBlank { album.title })?.value?.toIntOrNull() ?: 0
+            }
 
-        val pageDeferred = async(Dispatchers.IO) { fetchArtistPageDetails(pageUrl, artistName) }
-        val (topSongs, pageAlbums, similarArtists, pageBio) = pageDeferred.await()
-        val searchedAlbums = albumsDeferred.await()
+        val rawSingles = singlesDeferred.await()
+        val singles = rawSingles
+            .filter { s ->
+                val sTitleNorm = s.title.lowercase().replace(Regex("[^a-z0-9]"), "")
+                sortedAlbums.none { a -> a.title.lowercase().replace(Regex("[^a-z0-9]"), "") == sTitleNorm }
+            }
+            .distinctBy { it.title.lowercase().replace(Regex("[^a-z0-9]"), "") }
 
-        if (bioText.isBlank()) bioText = pageBio
+        val featuredOn = featuredDeferred.await()
+            .distinctBy { it.title.lowercase().replace(Regex("[^a-z0-9]"), "") }
 
-        val combinedAlbums = (pageAlbums + searchedAlbums).distinctBy { it.id }
-        val finalSongs = if (topSongs.isNotEmpty()) topSongs else search(artistName)
+        val artistPlaylists = playlistsDeferred.await()
+            .distinctBy { it.title.lowercase().replace(Regex("[^a-z0-9]"), "") }
 
-        ArtistCatalog(finalSongs.distinctBy { it.id }, combinedAlbums, similarArtists.distinctBy { it.id }, bioText)
+        val similarRaw = similarArtistsDeferred.await().distinctBy { it.browseId }
+
+        val similarArtists = similarRaw
+            .filter { !it.name.equals(qClean, ignoreCase = true) }
+            .map { Artist(id = it.browseId, name = it.name, imageUrl = it.thumbnailUrl.orEmpty()) }
+
+        val recentRelease = sortedAlbums.firstOrNull() ?: singles.firstOrNull()
+
+        ArtistCatalog(
+            topSongs = songs,
+            albums = sortedAlbums,
+            singles = singles,
+            featuredOn = featuredOn,
+            artistPlaylists = artistPlaylists,
+            similarArtists = similarArtists,
+            bio = "$artistName on YouTube Music.",
+            recentRelease = recentRelease
+        )
+    }
+
+    private fun fetchArtistsFromApi(url: String): List<Artist> {
+        val artists = mutableListOf<Artist>()
+        try {
+            val req = Request.Builder().url(url).addHeader("User-Agent", USER_AGENT).build()
+            val resp = client.newCall(req).execute()
+            val raw = resp.body?.string().orEmpty()
+            val clean = cleanApiResponse(raw)
+            if (clean.isNotBlank()) {
+                val json = JSONObject(clean)
+                val results = json.optJSONArray("results")
+                if (results != null) {
+                    for (i in 0 until results.length()) {
+                        val item = results.getJSONObject(i)
+                        val id = item.optString("id").ifBlank { item.optString("artistid") }
+                        val name = cleanText(item.optString("name").ifBlank { item.optString("title") })
+                        val image = item.optString("image")
+                            .replace("150x150", "500x500")
+                            .replace("50x50", "500x500")
+                            .replace("http://", "https://")
+                        if (id.isNotBlank() && name.isNotBlank()) {
+                            artists.add(Artist(id, name, image))
+                        }
+                    }
+                }
+            }
+        } catch (e: Exception) {
+            Log.e(TAG, "fetchArtistsFromApi error: ${e.message}")
+        }
+        return artists
     }
 
     private fun fetchArtistInfo(url: String): Pair<String, String> {
@@ -304,141 +395,31 @@ object MusicRepository {
         return albums
     }
 
-    // 4. Resolve Playable Audio URL
+    // 4. Resolve Playable Audio URL via YouTube Music
     suspend fun resolveStream(songId: String): String? = withContext(Dispatchers.IO) {
-        val detailsUrl = "https://www.jiosaavn.com/api.php?__call=song.getDetails&cc=in&_marker=0&_format=json&pids=$songId&ctx=android&api_version=4"
-        val request = Request.Builder()
-            .url(detailsUrl)
-            .addHeader("User-Agent", USER_AGENT)
-            .addHeader("Accept", "application/json, text/plain, */*")
-            .build()
-
-        try {
-            val response = client.newCall(request).execute()
-            val raw: String = response.body?.string().orEmpty()
-            val cleanJson = cleanApiResponse(raw)
-            if (cleanJson.isBlank()) {
-                Log.w(TAG, "Empty JSON response for songId: $songId, delegating to JioSaavnService")
-                return@withContext JioSaavnService.resolveStreamUrl(songId)
-            }
-
-            val json = JSONObject(cleanJson)
-
-            // Look up directly by ID, or check "songs" array, or extract first object
-            var songObj: JSONObject? = if (json.has(songId)) {
-                json.optJSONObject(songId)
-            } else if (json.has("songs")) {
-                val arr = json.optJSONArray("songs")
-                if (arr != null && arr.length() > 0) arr.getJSONObject(0) else null
-            } else null
-
-            if (songObj == null) {
-                val keys = json.keys()
-                while (keys.hasNext()) {
-                    val k = keys.next()
-                    val candidate = json.optJSONObject(k)
-                    if (candidate != null && (candidate.has("more_info") || candidate.has("encrypted_media_url"))) {
-                        songObj = candidate
-                        break
-                    }
-                }
-            }
-
-            if (songObj == null) {
-                Log.w(TAG, "Could not find song object in payload, delegating to JioSaavnService")
-                return@withContext JioSaavnService.resolveStreamUrl(songId)
-            }
-
-            val moreInfo = songObj.optJSONObject("more_info")
-
-            // 1. Primary encrypted media URL (check root first, then inside more_info)
-            var encryptedUrl = songObj.optString("encrypted_media_url").trim()
-            if (encryptedUrl.isBlank() && moreInfo != null) {
-                encryptedUrl = moreInfo.optString("encrypted_media_url").trim()
-            }
-
-            if (encryptedUrl.isNotBlank()) {
-                val decrypted = decryptMediaUrl(encryptedUrl)
-                if (!decrypted.isNullOrBlank() && decrypted.startsWith("http")) {
-                    val streamUrl: String = decrypted
-                        .replace("http://", "https://")
-                        .replace("_96.mp4", "_320.mp4")
-                        .replace("_160.mp4", "_320.mp4")
-                        .replace("_96.aac", "_320.aac")
-                        .replace("_160.aac", "_320.aac")
-                        .replace("_96", "_320")
-                        .replace("_160", "_320")
-                    Log.d(TAG, "Resolved 320kbps stream: $streamUrl")
-                    return@withContext streamUrl
-                }
-            }
-
-            // 2. Fallback to media preview URL
-            var previewUrl = songObj.optString("media_preview_url").trim()
-            if (previewUrl.isBlank() && moreInfo != null) {
-                previewUrl = moreInfo.optString("media_preview_url").trim()
-            }
-
-            if (previewUrl.isNotBlank()) {
-                val fallbackStream: String = previewUrl
-                    .replace("http://", "https://")
-                    .replace("preview.saavncdn.com", "aac.saavncdn.com")
-                    .replace("_96_p.mp4", "_320.mp4")
-                Log.d(TAG, "Resolved fallback preview stream: $fallbackStream")
-                return@withContext fallbackStream
-            }
-        } catch (e: Exception) {
-            Log.e(TAG, "resolveStream failed for $songId: ${e.message}")
+        if (songId.startsWith("yt_")) {
+            YouTubeRepository.resolveStream(songId)
+        } else {
+            YouTubeRepository.searchAndResolve(songId)
         }
-        JioSaavnService.resolveStreamUrl(songId)
     }
 
-    // Resolve stream with Hybrid / Selected Audio Source Preference
+    // Resolve stream with YouTube Music
     suspend fun resolveStreamForTrack(track: Track): String? = withContext(Dispatchers.IO) {
-        val mode = SettingsManager.preferredSource
+        val query = "${track.title} ${track.artist}".trim()
 
-        // Mode 1: YouTube Music Only
-        if (mode == "YouTube Music Only" || track.id.startsWith("yt_")) {
-            if (track.id.startsWith("yt_")) {
-                val ytStream = YouTubeRepository.resolveStream(track.id)
-                if (!ytStream.isNullOrEmpty()) return@withContext ytStream
+        if (track.id.startsWith("yt_")) {
+            val ytStream = YouTubeRepository.resolveStream(track.id)
+            if (!ytStream.isNullOrEmpty()) {
+                Log.d(TAG, "Resolved YouTube stream for track '${track.title}': $ytStream")
+                return@withContext ytStream
             }
-            val query = "${track.title} ${track.artist}".trim()
-            return@withContext YouTubeRepository.searchAndResolve(query)
         }
 
-        // Mode 2: JioSaavn 320kbps Only
-        if (mode == "JioSaavn 320kbps Only") {
-            var streamUrl = resolveStream(track.id)
-            if (!streamUrl.isNullOrEmpty()) return@withContext streamUrl
-            val query = "${track.title} ${track.artist}".trim()
-            val results = search(query)
-            if (results.isNotEmpty()) {
-                return@withContext resolveStream(results.first().id)
-            }
-            return@withContext null
-        }
+        Log.d(TAG, "Resolving stream via YouTube Music search for query='$query'")
+        val ytFallback = YouTubeRepository.searchAndResolve(query)
+        if (!ytFallback.isNullOrEmpty()) return@withContext ytFallback
 
-        // Mode 3: Auto Hybrid (JioSaavn 320kbps primary + YouTube Music Fallback)
-        var streamUrl = resolveStream(track.id)
-        if (!streamUrl.isNullOrEmpty()) return@withContext streamUrl
-
-        if (track.title.isNotBlank()) {
-            val query = "${track.title} ${track.artist}".trim()
-            val results = search(query)
-            if (results.isNotEmpty()) {
-                val matchedTrack = results.first()
-                streamUrl = resolveStream(matchedTrack.id)
-                if (!streamUrl.isNullOrEmpty()) {
-                    Log.d(TAG, "Matched external track '${track.title}' to JioSaavn ID: ${matchedTrack.id}")
-                    return@withContext streamUrl
-                }
-            }
-
-            Log.d(TAG, "Attempting YouTube Music fallback stream for: $query")
-            val ytFallback = YouTubeRepository.searchAndResolve(query)
-            if (!ytFallback.isNullOrEmpty()) return@withContext ytFallback
-        }
         null
     }
 
@@ -478,23 +459,201 @@ object MusicRepository {
     }
 
     // 5. Album & Playlist Details for AlbumDetailScreen
+    suspend fun getAlbumObjectDetails(albumId: String): Album? = withContext(Dispatchers.IO) {
+        if (albumId.startsWith("yt_pl_") || albumId.startsWith("VL") || albumId.startsWith("PL") || albumId.startsWith("MP") || albumId.startsWith("RD")) {
+            val ytAlbum = YouTubeRepository.getPlaylistDetails(albumId)
+            if (ytAlbum != null && ytAlbum.tracks.isNotEmpty()) return@withContext ytAlbum
+        }
+
+        val tracks = getAlbumDetails(albumId)
+        if (tracks.isNotEmpty()) {
+            return@withContext Album(
+                id = albumId,
+                title = tracks.first().artist + " Collection",
+                artist = tracks.first().artist,
+                coverUrl = tracks.first().thumbnailUrl,
+                year = "${tracks.size} songs",
+                tracks = tracks
+            )
+        }
+        null
+    }
+
     suspend fun getAlbumDetails(albumId: String): List<Track> = withContext(Dispatchers.IO) {
-        // Try album details first (albumid)
-        val albumUrl = "https://www.jiosaavn.com/api.php?__call=content.getAlbumDetails&_format=json&cc=in&_marker=0&albumid=$albumId&ctx=android&api_version=4"
-        var tracks = fetchTracksFromApi(albumUrl, "list")
-        if (tracks.isNotEmpty()) return@withContext tracks
+        if (albumId == "ankur_featured_playlist") {
+            return@withContext getFeaturedAlbums().firstOrNull { it.id == albumId }?.tracks ?: emptyList()
+        }
 
-        // Try playlist details (playlist.getDetails with listid)
-        val playlistUrl = "https://www.jiosaavn.com/api.php?__call=playlist.getDetails&_format=json&cc=in&_marker=0&listid=$albumId&ctx=android&api_version=4"
-        tracks = fetchTracksFromApi(playlistUrl, "list")
-        if (tracks.isNotEmpty()) return@withContext tracks
+        val cleanId = albumId.removePrefix("yt_pl_").removePrefix("yt_")
 
-        // Try content.getPlaylistDetails with listid
-        val contentPlaylistUrl = "https://www.jiosaavn.com/api.php?__call=content.getPlaylistDetails&_format=json&cc=in&_marker=0&listid=$albumId&ctx=android&api_version=4"
-        tracks = fetchTracksFromApi(contentPlaylistUrl, "list")
-        if (tracks.isNotEmpty()) return@withContext tracks
+        // 1. Try InnerTubeEngine.browse
+        val browseTracks = InnerTubeEngine.browse(cleanId)
+        if (browseTracks.isNotEmpty()) return@withContext browseTracks
+
+        // 2. Try YouTubeRepository.getPlaylistTracks
+        val ytTracks = YouTubeRepository.getPlaylistTracks(cleanId)
+        if (ytTracks.isNotEmpty()) return@withContext ytTracks
+
+        // 3. Try YouTubeRepository.getPlaylistDetails
+        val ytDetails = YouTubeRepository.getPlaylistDetails(cleanId)
+        if (ytDetails?.tracks?.isNotEmpty() == true) return@withContext ytDetails.tracks
 
         emptyList()
+    }
+
+    private suspend fun getUSTracksForPlaylist(albumId: String): List<Track> = withContext(Dispatchers.IO) {
+        val searchTerm = when {
+            albumId.contains("pop") || albumId.contains("trending") -> "Billboard Pop Hits 2025"
+            albumId.contains("hip") || albumId.contains("rap") -> "US Rap Hip Hop 2025"
+            albumId.contains("rnb") || albumId.contains("soul") -> "RnB Hits 2025"
+            albumId.contains("dance") || albumId.contains("edm") -> "EDM Hits 2025"
+            else -> "Global Top Hits 2025"
+        }
+        search(searchTerm)
+    }
+
+    fun getUSPlaylists(genre: String): List<Album> {
+        val allUs = listOf(
+            Album(
+                id = "us_trending_today_famous",
+                title = "Trending Today — Famous",
+                artist = "Taylor Swift, Drake, The Weeknd, Billie Eilish, Bruno Mars",
+                coverUrl = "https://images.unsplash.com/photo-1514525253161-7a46d19cd819?w=500&auto=format&fit=crop"
+            ),
+            Album(
+                id = "us_top_streamed_pop",
+                title = "Top Streamed Pop (2010–2026)",
+                artist = "Most Streamed Pop Anthems & Breakthrough Hits",
+                coverUrl = "https://images.unsplash.com/photo-1470225620780-dba8ba36b745?w=500&auto=format&fit=crop"
+            ),
+            Album(
+                id = "us_todays_hits",
+                title = "Today's Hits",
+                artist = "Sabrina Carpenter, Billie Eilish, Chappell Roan, Post Malone, Kendrick Lamar",
+                coverUrl = "https://images.unsplash.com/photo-1470225620780-dba8ba36b745?w=500&auto=format&fit=crop"
+            ),
+            Album(
+                id = "us_global_top_100",
+                title = "Apple Music Top 100 Global",
+                artist = "Official World Top Chart",
+                coverUrl = "https://images.unsplash.com/photo-1470225620780-dba8ba36b745?w=500&auto=format&fit=crop"
+            ),
+            Album(
+                id = "us_trending_now",
+                title = "Trending Now USA",
+                artist = "Sabrina Carpenter, Billie Eilish, Chappell Roan",
+                coverUrl = "https://images.unsplash.com/photo-1511671782779-c97d3d27a1d4?w=500&auto=format&fit=crop"
+            ),
+            Album(
+                id = "us_billboard_hot_100",
+                title = "Billboard Hot 100 US",
+                artist = "Post Malone, Morgan Wallen, Dua Lipa",
+                coverUrl = "https://images.unsplash.com/photo-1493225457124-a3eb161ffa5f?w=500&auto=format&fit=crop"
+            ),
+            Album(
+                id = "us_best_of_hiphop",
+                title = "Best of Hip-Hop",
+                artist = "Travis Scott, Playboi Carti, Drake, Future, Young Thug",
+                coverUrl = "https://images.unsplash.com/photo-1508700115892-45ecd05ae2ad?w=500&auto=format&fit=crop"
+            ),
+            Album(
+                id = "us_top_streamed_hiphop",
+                title = "Top Streamed Hip-Hop (2010–2026)",
+                artist = "Most Streamed Rap Anthems & Breakthrough Hits",
+                coverUrl = "https://images.unsplash.com/photo-1508700115892-45ecd05ae2ad?w=500&auto=format&fit=crop"
+            ),
+            Album(
+                id = "us_pop_rising",
+                title = "US Pop Rising",
+                artist = "Charli xcx, Tate McRae, Gracie Abrams",
+                coverUrl = "https://images.unsplash.com/photo-1510915361894-db8b60106cb1?w=500&auto=format&fit=crop"
+            ),
+            Album(
+                id = "us_dance_edm",
+                title = "Dance & EDM Party Hits",
+                artist = "Calvin Harris, David Guetta, Chainsmokers",
+                coverUrl = "https://images.unsplash.com/photo-1516450360452-9312f5e86fc7?w=500&auto=format&fit=crop"
+            ),
+            Album(
+                id = "us_top_streamed_rnb",
+                title = "Top Streamed R&B (2010–2026)",
+                artist = "Most Streamed R&B & Soul Classics",
+                coverUrl = "https://images.unsplash.com/photo-1520523839897-bd0b52f945a0?w=500&auto=format&fit=crop"
+            ),
+            Album(
+                id = "us_rnb_soul",
+                title = "R&B & Soul Gold",
+                artist = "SZA, Frank Ocean, The Weeknd, Bruno Mars",
+                coverUrl = "https://images.unsplash.com/photo-1520523839897-bd0b52f945a0?w=500&auto=format&fit=crop"
+            ),
+            Album(
+                id = "us_acoustic_pop",
+                title = "Acoustic & Chill Pop",
+                artist = "Ed Sheeran, Shawn Mendes, Olivia Rodrigo",
+                coverUrl = "https://images.unsplash.com/photo-1511379938547-c1f69419868d?w=500&auto=format&fit=crop"
+            ),
+            Album(
+                id = "us_90s_hip_hop",
+                title = "90s West Coast Rap",
+                artist = "2Pac, Snoop Dogg, Dr. Dre, 50 Cent",
+                coverUrl = "https://images.unsplash.com/photo-1498038432885-c6f3f1b912ee?w=500&auto=format&fit=crop"
+            )
+        )
+
+        return when {
+            genre.contains("Pop", ignoreCase = true) -> allUs.filter { it.id.contains("pop") || it.id.contains("today") || it.id.contains("trending") || it.id.contains("billboard") || it.id.contains("global") }
+            genre.contains("Hip", ignoreCase = true) || genre.contains("Rap", ignoreCase = true) -> allUs.filter { it.id.contains("hiphop") || it.id.contains("rap") || it.id.contains("hip_hop") }
+            genre.contains("Acoustic", ignoreCase = true) -> allUs.filter { it.id.contains("acoustic") }
+            else -> allUs
+        }
+    }
+
+    suspend fun getGenrePlaylists(genre: String): List<Album> = coroutineScope {
+        if (genre == "All") return@coroutineScope getFeaturedAlbums()
+
+        val isWesternGenre = genre.contains("USA", ignoreCase = true) || genre.contains("Pop", ignoreCase = true) || genre.contains("Hip", ignoreCase = true) || genre.contains("Acoustic", ignoreCase = true)
+
+        val query = "$genre Top Hits 2020 2026"
+
+        val ytDeferred = async(Dispatchers.IO) { YouTubeRepository.searchPlaylists(query) }
+        val spotifyDeferred = async(Dispatchers.IO) { SpotifyRepository.getGenrePlaylists(genre) }
+
+        val ytList = ytDeferred.await()
+        val spotifyList = spotifyDeferred.await()
+
+        val usPlaylists = if (isWesternGenre) getUSPlaylists(genre) else emptyList()
+
+        val hindiRegex = Regex("(?i)\\b(bollywood|hindi|arijit|pritam|shreya|badshah|punjabi|siddhu|diljit)\\b")
+
+        val combined = (ytList + spotifyList + usPlaylists)
+            .filter { alb ->
+                val text = "${alb.title} ${alb.artist}".lowercase()
+                when {
+                    genre.equals("USA Pop", ignoreCase = true) -> !text.contains(hindiRegex) && !alb.id.contains("saavn")
+                    genre.equals("Bollywood", ignoreCase = true) -> !text.contains("billboard") && !alb.id.startsWith("us_")
+                    genre.equals("Punjabi", ignoreCase = true) -> (text.contains("punjabi") || alb.id.contains("punjabi")) && !alb.id.startsWith("us_")
+                    else -> true
+                }
+            }
+            .distinctBy { it.id }
+            .shuffled()
+
+        if (combined.isNotEmpty()) return@coroutineScope combined
+
+        val fallbackTracks = search("$genre hits 2024")
+        if (fallbackTracks.isNotEmpty()) {
+            listOf(
+                Album(
+                    id = "gen_${genre.lowercase()}",
+                    title = "$genre Top Hits (2010–2026)",
+                    artist = "Curated $genre Playlist",
+                    coverUrl = fallbackTracks.first().thumbnailUrl,
+                    tracks = fallbackTracks
+                )
+            )
+        } else {
+            emptyList()
+        }
     }
 
     suspend fun getAlbumTracks(albumId: String): List<Track> = getAlbumDetails(albumId)
