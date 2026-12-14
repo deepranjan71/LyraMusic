@@ -2,11 +2,12 @@ package com.deep.musicplayer
 
 import android.content.Context
 import android.content.SharedPreferences
+import android.util.Log
 import androidx.compose.runtime.mutableStateListOf
 import com.google.gson.Gson
-import com.google.gson.reflect.TypeToken
 
 object RecentlyPlayedManager {
+    private const val TAG = "RecentlyPlayedManager"
     private const val PREFS_NAME = "lyra_recently_played_prefs"
     private const val KEY_RECENT_TRACKS = "recently_played_tracks"
     private const val MAX_RECENT_TRACKS = 30
@@ -26,12 +27,13 @@ object RecentlyPlayedManager {
         val json = prefs.getString(KEY_RECENT_TRACKS, null)
         if (!json.isNullOrBlank()) {
             try {
-                val type = object : TypeToken<List<Track>>() {}.type
-                val loaded: List<Track> = gson.fromJson(json, type) ?: emptyList()
+                val array = gson.fromJson(json, Array<Track>::class.java)
+                val loaded = array?.toList() ?: emptyList()
                 recentlyPlayedTracks.clear()
                 recentlyPlayedTracks.addAll(loaded)
+                Log.d(TAG, "Successfully loaded ${recentlyPlayedTracks.size} recently played tracks from disk")
             } catch (e: Exception) {
-                e.printStackTrace()
+                Log.e(TAG, "Error loading recently played tracks: ${e.message}", e)
             }
         }
     }
@@ -40,18 +42,17 @@ object RecentlyPlayedManager {
         if (!::prefs.isInitialized) return
         try {
             val json = gson.toJson(recentlyPlayedTracks.toList())
-            prefs.edit().putString(KEY_RECENT_TRACKS, json).apply()
+            prefs.edit().putString(KEY_RECENT_TRACKS, json).commit()
+            Log.d(TAG, "Successfully committed ${recentlyPlayedTracks.size} recently played tracks to disk")
         } catch (e: Exception) {
-            e.printStackTrace()
+            Log.e(TAG, "Error saving recently played tracks: ${e.message}", e)
         }
     }
 
     fun addTrack(track: Track) {
-        // Remove existing instance if present to move it to top
         recentlyPlayedTracks.removeAll { it.id == track.id }
         recentlyPlayedTracks.add(0, track)
 
-        // Trim to max capacity
         if (recentlyPlayedTracks.size > MAX_RECENT_TRACKS) {
             recentlyPlayedTracks.removeAt(recentlyPlayedTracks.size - 1)
         }

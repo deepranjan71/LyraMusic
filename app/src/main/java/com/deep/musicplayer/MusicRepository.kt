@@ -2,10 +2,11 @@ package com.deep.musicplayer
 
 import android.util.Base64
 import android.util.Log
-import com.deep.musicplayer.YouTubeRepository
+import com.deep.musicplayer.data.innertube.HomeCache
 import com.deep.musicplayer.data.innertube.InnerTubeEngine
 import com.deep.musicplayer.data.innertube.InnerTubeShelf
 import com.deep.musicplayer.data.innertube.ParsedArtistPage
+import com.deep.musicplayer.data.spotify.SpotifyTrackMatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
@@ -84,7 +85,7 @@ object MusicRepository {
 
     // Fresh chart playlists (new releases + trending) - always fetch latest from YouTube
     suspend fun getTrendingYouTubePlaylists(category: String? = null): List<Album> = withContext(Dispatchers.IO) {
-        val freshCharts = try { getRealtimeYouTubeCharts() } catch (_: Exception) { emptyList<Album>() }
+        val freshCharts = try { getRealtimeYouTubeCharts() } catch (_: Exception) { emptyList() }
 
         val trendingPlaylists = when (category?.lowercase()) {
             "new releases", "newreleases" -> listOf(
@@ -92,7 +93,6 @@ object MusicRepository {
                     title = "New Releases",
                     tracks = emptyList(),
                     playlists = HomeCache.fetchTrendingPlaylistsForCategory("New Releases", "Today's Global Hits 2025 YouTube Music")
-                        ?: emptyList()
                 )
             )
             null -> listOf(
@@ -100,13 +100,23 @@ object MusicRepository {
                     title = "Trending Now",
                     tracks = emptyList(),
                     playlists = HomeCache.fetchTrendingPlaylistsForCategory("Trending", "Today's Global Hits 2025 YouTube Music")
-                        ?: emptyList()
                 )
             )
             else -> emptyList()
         }
 
-        (freshCharts + trendingPlaylists.flatMap { it.playlists }).distinctBy { it.id }.take(20)
+        val trendingAlbums = trendingPlaylists.flatMap { shelf ->
+            shelf.playlists.map { tile ->
+                Album(
+                    id = tile.browseId,
+                    title = tile.title,
+                    artist = tile.subtitle,
+                    coverUrl = tile.thumbnailUrl
+                )
+            }
+        }
+
+        (freshCharts + trendingAlbums).distinctBy { it.id }.take(20)
     }
 
     // 3. Search Tracks (100% Pure YouTube Music InnerTube Search)
@@ -121,9 +131,6 @@ object MusicRepository {
         }
         emptyList()
     }
-
-    // Direct Search
-    suspend fun searchSaavnOnly(query: String): List<Track> = search(query)
 
     // 3b. Ultra-Fast Parallel Multi-Category Search (Tracks + Playlists + Artists)
     suspend fun searchRich(query: String): RichSearchResult = coroutineScope {
@@ -337,10 +344,6 @@ object MusicRepository {
                                 .ifBlank { item.optString("imageUrl") }
                                 .ifBlank { item.optString("thumb") }
                         )
-                        if (image.isBlank()) {
-                            val cleanName = name.replace(" ", "_")
-                            image = "https://c.saavncdn.com/artists/${cleanName}_500x500.jpg"
-                        }
                         if (id.isNotBlank() && name.isNotBlank()) {
                             similarArtists.add(Artist(id, name, image))
                         }
@@ -397,15 +400,22 @@ object MusicRepository {
 
     // 4. Resolve Playable Audio URL via YouTube Music
     suspend fun resolveStream(songId: String): String? = withContext(Dispatchers.IO) {
-        if (songId.startsWith("yt_")) {
-            YouTubeRepository.resolveStream(songId)
-        } else {
-            YouTubeRepository.searchAndResolve(songId)
-        }
+        YouTubeRepository.resolveStream(songId) ?: YouTubeRepository.searchAndResolve(songId)
     }
 
     // Resolve stream with YouTube Music
     suspend fun resolveStreamForTrack(track: Track): String? = withContext(Dispatchers.IO) {
+        if (track.id.startsWith("spotify_")) {
+            val matchedTrack = SpotifyTrackMatcher.resolvePlayableTrack(track)
+            if (matchedTrack != null) {
+                val stream = YouTubeRepository.resolveStream(matchedTrack.id)
+                if (!stream.isNullOrEmpty()) {
+                    Log.d(TAG, "Resolved Spotify track '${track.title}' to playable stream: $stream")
+                    return@withContext stream
+                }
+            }
+        }
+
         val query = "${track.title} ${track.artist}".trim()
 
         if (track.id.startsWith("yt_")) {
@@ -480,6 +490,9 @@ object MusicRepository {
     }
 
     suspend fun getAlbumDetails(albumId: String): List<Track> = withContext(Dispatchers.IO) {
+        if (albumId.startsWith("spotify_")) {
+            return@withContext SpotifyRepository.getPlaylistTracks(albumId)
+        }
         if (albumId == "ankur_featured_playlist") {
             return@withContext getFeaturedAlbums().firstOrNull { it.id == albumId }?.tracks ?: emptyList()
         }
@@ -629,7 +642,7 @@ object MusicRepository {
             .filter { alb ->
                 val text = "${alb.title} ${alb.artist}".lowercase()
                 when {
-                    genre.equals("USA Pop", ignoreCase = true) -> !text.contains(hindiRegex) && !alb.id.contains("saavn")
+                    genre.equals("USA Pop", ignoreCase = true) -> !text.contains(hindiRegex)
                     genre.equals("Bollywood", ignoreCase = true) -> !text.contains("billboard") && !alb.id.startsWith("us_")
                     genre.equals("Punjabi", ignoreCase = true) -> (text.contains("punjabi") || alb.id.contains("punjabi")) && !alb.id.startsWith("us_")
                     else -> true

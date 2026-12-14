@@ -51,6 +51,7 @@ import androidx.compose.ui.unit.sp
 fun PlayerBottomUtilities(
     onOpenQueue: () -> Unit = {},
     onToggleLyrics: () -> Unit = {},
+    onOpenEqualizer: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -171,6 +172,19 @@ fun PlayerBottomUtilities(
                         color = Color.White.copy(alpha = 0.85f)
                     )
                 }
+            }
+
+            // Equalizer Button
+            IconButton(
+                onClick = onOpenEqualizer,
+                modifier = Modifier.size(40.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Default.GraphicEq,
+                    contentDescription = "Equalizer",
+                    tint = Color.White.copy(alpha = 0.65f),
+                    modifier = Modifier.size(22.dp)
+                )
             }
 
             // Queue Button

@@ -1,10 +1,12 @@
 package com.deep.musicplayer
 
+import android.content.Context
 import android.util.Log
 import com.google.gson.Gson
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -12,6 +14,8 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
 import java.util.concurrent.TimeUnit
+
+enum class LyricsMode { ORIGINAL, TRANSLATE, ROMANIZE }
 
 data class GeminiTrackInfo(
     val title: String,
@@ -24,16 +28,150 @@ data class GeminiPlaylistResult(
     val tracks: List<GeminiTrackInfo> = emptyList()
 )
 
+data class GeminiLyricTransitionCandidate(
+    val id: String,
+    val outgoingTitle: String,
+    val outgoingArtist: String,
+    val incomingTitle: String,
+    val incomingArtist: String,
+    val sharedWord: String,
+    val outgoingContext: String,
+    val incomingContext: String,
+    val localScore: Double,
+    val outgoingBpm: Double,
+    val incomingBpm: Double,
+    val outgoingKey: String,
+    val incomingKey: String
+)
+
 object GeminiLLMManager {
     private const val TAG = "GeminiLLMManager"
+    private const val MODEL = "gemini-flash-latest"
+    private const val PREFS = "gemini_prefs"
 
     private val client = OkHttpClient.Builder()
         .connectTimeout(15, TimeUnit.SECONDS)
         .readTimeout(15, TimeUnit.SECONDS)
         .build()
 
-    // Gemini API Key - Optional (If empty, falls back to Lyra AI prompt parser)
+    // Gemini API Key - Saved in SharedPreferences
+    @Volatile
     var apiKey: String = ""
+
+    fun init(context: Context) {
+        apiKey = context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .getString("api_key", "").orEmpty()
+    }
+
+    fun saveApiKey(context: Context, key: String) {
+        apiKey = key.trim()
+        context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .edit().putString("api_key", apiKey).apply()
+    }
+
+    suspend fun rankLyricTransitions(
+        candidates: List<GeminiLyricTransitionCandidate>
+    ): List<String>? = withContext(Dispatchers.IO) {
+        val key = apiKey
+        if (key.isBlank() || candidates.isEmpty()) return@withContext null
+
+        try {
+            val prompt = """
+                You are ranking possible DJ transitions between songs. Rank the supplied candidates
+                from best to worst for a smooth lyric-and-mood handoff. The shared word is the
+                transition pivot; use the short surrounding lyric context and local musical
+                compatibility score, BPM, and key as evidence. Prefer natural semantic or emotional
+                continuity without sacrificing musical fit. Do not invent candidates or return lyric
+                text. Return only a JSON array containing candidate IDs in ranked order.
+                Candidates:
+                ${Gson().toJson(candidates)}
+            """.trimIndent()
+            val payload = JSONObject()
+                .put("contents", JSONArray().put(JSONObject().put("parts",
+                    JSONArray().put(JSONObject().put("text", prompt)))))
+                .put("generationConfig", JSONObject()
+                    .put("temperature", 0.1)
+                    .put("maxOutputTokens", 512)
+                    .put("responseMimeType", "application/json"))
+            val request = Request.Builder()
+                .url("https://generativelanguage.googleapis.com/v1beta/models/$MODEL:generateContent")
+                .header("x-goog-api-key", key)
+                .post(payload.toString().toRequestBody("application/json".toMediaType()))
+                .build()
+
+            client.newCall(request).execute().use { response ->
+                if (!response.isSuccessful) {
+                    Log.w(TAG, "Lyric transition ranking HTTP ${response.code}")
+                    return@withContext null
+                }
+                val text = JSONObject(response.body?.string().orEmpty())
+                    .optJSONArray("candidates")?.optJSONObject(0)
+                    ?.optJSONObject("content")?.optJSONArray("parts")
+                    ?.optJSONObject(0)?.optString("text").orEmpty()
+                    .removePrefix("```json").removeSuffix("```").trim()
+                val parsed = JSONArray(text)
+                val allowedIds = candidates.mapTo(HashSet()) { it.id }
+                val rankedIds = LinkedHashSet<String>()
+                for (index in 0 until parsed.length()) {
+                    val id = parsed.optString(index)
+                    if (id in allowedIds) rankedIds += id
+                }
+                rankedIds.toList().ifEmpty {
+                    Log.w(TAG, "Gemini returned no valid lyric transition IDs")
+                    null
+                }
+            }
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.w(TAG, "Lyric transition ranking failed: ${e.message}")
+            null
+        }
+    }
+
+    suspend fun rewriteLyrics(lines: List<String>, mode: LyricsMode): List<String>? =
+        withContext(Dispatchers.IO) {
+            if (apiKey.isBlank() || lines.isEmpty() || mode == LyricsMode.ORIGINAL) return@withContext null
+            val task = if (mode == LyricsMode.TRANSLATE)
+                "Translate each line into natural English. Keep lines that are already English unchanged."
+            else
+                "Rewrite each line in Latin script as it is pronounced (for example Hindi in Devanagari becomes Hinglish). Keep lines already in Latin script unchanged."
+            val prompt = "$task\nInput is a JSON array of ${lines.size} strings. " +
+                "Return ONLY a JSON array of exactly ${lines.size} strings, same order, one output per input line. " +
+                "Never merge or split lines.\n${JSONArray(lines)}"
+
+            try {
+                val payload = JSONObject()
+                    .put("contents", JSONArray().put(JSONObject().put("parts",
+                        JSONArray().put(JSONObject().put("text", prompt)))))
+                    .put("generationConfig", JSONObject()
+                        .put("temperature", 0.2)
+                        .put("maxOutputTokens", 8192)
+                        .put("responseMimeType", "application/json"))
+                val request = Request.Builder()
+                    .url("https://generativelanguage.googleapis.com/v1beta/models/$MODEL:generateContent")
+                    .header("x-goog-api-key", apiKey)
+                    .post(payload.toString().toRequestBody("application/json".toMediaType()))
+                    .build()
+                val slowClient = client.newBuilder().readTimeout(40, TimeUnit.SECONDS).build()
+                slowClient.newCall(request).execute().use { resp ->
+                    if (!resp.isSuccessful) {
+                        Log.w(TAG, "Lyrics rewrite HTTP ${resp.code}")
+                        return@withContext null
+                    }
+                    val text = JSONObject(resp.body?.string().orEmpty())
+                        .optJSONArray("candidates")?.optJSONObject(0)
+                        ?.optJSONObject("content")?.optJSONArray("parts")
+                        ?.optJSONObject(0)?.optString("text").orEmpty()
+                    val arr = JSONArray(text)
+                    if (arr.length() != lines.size) return@withContext null   // reject misaligned output
+                    List(arr.length()) { arr.optString(it) }
+                }
+            } catch (e: Exception) {
+                Log.w(TAG, "Lyrics rewrite failed: ${e.message}")
+                null
+            }
+        }
 
     suspend fun generatePlaylistWithLLM(prompt: String): Album = coroutineScope {
         if (prompt.isBlank()) return@coroutineScope Album("ai_empty", "AI Playlist", "Lyra AI", "")
@@ -74,10 +212,11 @@ object GeminiLLMManager {
                 }
 
                 val body = jsonPayload.toString().toRequestBody("application/json".toMediaType())
-                val url = "https://generativelanguage.googleapis.com/v1beta/models/gemini-1.5-flash:generateContent?key=$apiKey"
+                val url = "https://generativelanguage.googleapis.com/v1beta/models/$MODEL:generateContent"
 
                 val request = Request.Builder()
                     .url(url)
+                    .header("x-goog-api-key", apiKey)
                     .post(body)
                     .build()
 
@@ -126,9 +265,7 @@ object GeminiLLMManager {
         }
 
         val title = parsedResult?.playlist_title?.ifBlank { "🤖 AI: ${prompt.take(20)}" } ?: "🤖 AI: ${prompt.take(20)}"
-        val cover = resolvedTracks.firstOrNull()?.thumbnailUrl.orEmpty().ifBlank {
-            "https://c.saavncdn.com/artists/Arijit_Singh_002_20230323062147_500x500.jpg"
-        }
+        val cover = resolvedTracks.firstOrNull()?.thumbnailUrl.orEmpty()
 
         Album(
             id = "ai_llm_${prompt.hashCode()}",

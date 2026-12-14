@@ -1,304 +1,181 @@
 package com.deep.musicplayer
 
+import androidx.compose.animation.AnimatedVisibilityScope
+import androidx.compose.animation.ExperimentalSharedTransitionApi
+import androidx.compose.animation.SharedTransitionScope
 import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.itemsIndexed
-import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.ArrowBack
-import androidx.compose.material.icons.filled.Favorite
-import androidx.compose.material.icons.filled.FavoriteBorder
-import androidx.compose.material.icons.filled.MoreVert
-import androidx.compose.material.icons.filled.PlayArrow
-import androidx.compose.material.icons.filled.Shuffle
-import androidx.compose.material3.*
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.layout.ContentScale
-import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
-import coil.compose.AsyncImage
+import android.widget.Toast
+import com.deep.musicplayer.automix.AutomixEngine
+import com.deep.musicplayer.automix.LyricLinkStore
+import com.deep.musicplayer.automix.LyricMixBuilder
+import com.deep.musicplayer.data.innertube.InnerTubeEngine
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.launch
+import com.deep.musicplayer.ui.applemusic.AlbumScreen
+import com.deep.musicplayer.ui.applemusic.AlbumUi
+import com.deep.musicplayer.ui.applemusic.AppleTrack
+import com.deep.musicplayer.ui.applemusic.BestPartMixRow
+import com.deep.musicplayer.ui.applemusic.LyricMixRow
+import com.deep.musicplayer.ui.applemusic.LyricMixState
+import com.deep.musicplayer.automix.BestPartAutomixManager
+import dev.chrisbanes.haze.HazeState
 
+@OptIn(ExperimentalSharedTransitionApi::class)
 @Composable
 fun AlbumDetailScreen(
     album: Album,
     onBack: () -> Unit,
-    onTrackSelected: (List<Track>, Int) -> Unit
+    onTrackSelected: (List<Track>, Int) -> Unit,
+    sharedScope: SharedTransitionScope? = null,
+    animScope: AnimatedVisibilityScope? = null,
 ) {
-    var albumTracks by remember { mutableStateOf<List<Track>>(emptyList()) }
-    var isLoading by remember { mutableStateOf(true) }
-    var selectedOptionTrack by remember { mutableStateOf<Track?>(null) }
-    var isLikedAlbum by remember { mutableStateOf(false) }
+    val context = LocalContext.current
+    val artworkRepo = remember { ArtworkRepository.getInstance(context) }
 
-    // Fetch the album tracklist when the screen opens
+    val cachedTracks = remember(album.id) { AlbumCache.getTracks(album.id) ?: album.tracks }
+    var displayAlbum by remember(album.id) { mutableStateOf(album) }
+    var albumTracks by remember(album.id) { mutableStateOf(cachedTracks) }
+    var isTracksLoading by remember(album.id) { mutableStateOf(cachedTracks.isEmpty()) }
+
+    val albumArtState by rememberAlbumArt(artworkRepo, displayAlbum.artist, displayAlbum.title, fallbackUrl = displayAlbum.coverUrl)
+    val coverUrl = albumArtState?.url ?: displayAlbum.coverUrl
+
+    val dominantColors = rememberDominantColors(
+        context = context,
+        artworkUri = coverUrl,
+        defaultColors = DominantColors(primary = Color(0xFF1E293B), accent = Color(0xFF1ED760))
+    )
+
     LaunchedEffect(album.id) {
-        isLoading = true
-        var tracks = when {
-            album.tracks.isNotEmpty() -> album.tracks
-            album.id.startsWith("spotify_") -> SpotifyRepository.getPlaylistTracks(album.id)
-            else -> MusicRepository.getAlbumDetails(album.id)
-        }
-
-        // Resilient fallback: if tracklist is empty, search songs by playlist/album title
-        if (tracks.isEmpty() && album.title.isNotBlank()) {
-            tracks = MusicRepository.search(album.title)
-        }
-
-        albumTracks = tracks
-        isLoading = false
-    }
-
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .background(MaterialTheme.colorScheme.background)
-    ) {
-        // Top Navigation Bar
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .statusBarsPadding()
-                .padding(horizontal = 8.dp, vertical = 8.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            IconButton(onClick = onBack) {
-                Icon(imageVector = Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back")
-            }
-            Text(
-                text = album.title,
-                style = MaterialTheme.typography.titleLarge,
-                fontWeight = FontWeight.Bold,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.weight(1f)
-            )
-        }
-
-        if (isLoading) {
-            Column(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .padding(16.dp),
-                horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(16.dp)
-            ) {
-                Box(
-                    modifier = Modifier
-                        .size(180.dp)
-                        .shimmerEffect(RoundedCornerShape(16.dp))
-                )
-                Box(
-                    modifier = Modifier
-                        .width(200.dp)
-                        .height(26.dp)
-                        .shimmerEffect(RoundedCornerShape(8.dp))
-                )
-                Box(
-                    modifier = Modifier
-                        .width(140.dp)
-                        .height(16.dp)
-                        .shimmerEffect(RoundedCornerShape(6.dp))
-                )
-                Spacer(modifier = Modifier.height(10.dp))
-                repeat(4) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Box(
-                            modifier = Modifier
-                                .size(50.dp)
-                                .shimmerEffect(RoundedCornerShape(8.dp))
-                        )
-                        Spacer(modifier = Modifier.width(12.dp))
-                        Column(modifier = Modifier.weight(1f)) {
-                            Box(
-                                modifier = Modifier
-                                    .fillMaxWidth(0.65f)
-                                    .height(16.dp)
-                                    .shimmerEffect(RoundedCornerShape(4.dp))
-                            )
-                            Spacer(modifier = Modifier.height(6.dp))
-                            Box(
-                                modifier = Modifier
-                                    .fillMaxWidth(0.35f)
-                                    .height(12.dp)
-                                    .shimmerEffect(RoundedCornerShape(4.dp))
-                            )
-                        }
-                    }
-                }
-            }
+        if (album.tracks.isNotEmpty()) {
+            displayAlbum = album
+            albumTracks = album.tracks
+            AlbumCache.putTracks(album.id, album.tracks)
+            isTracksLoading = false
         } else {
-            LazyColumn(
-                modifier = Modifier.fillMaxSize(),
-                contentPadding = PaddingValues(bottom = 140.dp)
-            ) {
-                item {
-                    // Header Banner & Metadata Area
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(16.dp),
-                        horizontalAlignment = Alignment.CenterHorizontally
-                    ) {
-                        AsyncImage(
-                            model = album.coverUrl,
-                            contentDescription = album.title,
-                            contentScale = ContentScale.Crop,
-                            modifier = Modifier
-                                .size(220.dp)
-                                .clip(RoundedCornerShape(16.dp))
-                        )
-                        Spacer(modifier = Modifier.height(16.dp))
-                        Text(
-                            text = album.title,
-                            style = MaterialTheme.typography.headlineSmall,
-                            fontWeight = FontWeight.Bold,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                        Spacer(modifier = Modifier.height(4.dp))
-                        Text(
-                            text = "${albumTracks.size} songs • ${album.artist}",
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                        Spacer(modifier = Modifier.height(20.dp))
-
-                        // Action Bar: Heart + Cyan Play Capsule + Shuffle Button (Matching Screenshot 1)
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceEvenly,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            // Like Button
-                            IconButton(
-                                onClick = { isLikedAlbum = !isLikedAlbum },
-                                modifier = Modifier
-                                    .size(48.dp)
-                                    .clip(CircleShape)
-                                    .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f))
-                            ) {
-                                Icon(
-                                    imageVector = if (isLikedAlbum) Icons.Default.Favorite else Icons.Default.FavoriteBorder,
-                                    contentDescription = "Like",
-                                    tint = if (isLikedAlbum) Color(0xFFFF2D55) else MaterialTheme.colorScheme.onSurface
-                                )
-                            }
-
-                            // Large Light Blue/Cyan Capsule Play Button (Matching Screenshot 1)
-                            Button(
-                                onClick = {
-                                    if (albumTracks.isNotEmpty()) {
-                                        onTrackSelected(albumTracks, 0)
-                                    }
-                                },
-                                modifier = Modifier
-                                    .height(52.dp)
-                                    .width(180.dp),
-                                shape = RoundedCornerShape(26.dp),
-                                colors = ButtonDefaults.buttonColors(
-                                    containerColor = Color(0xFF87C2F5),
-                                    contentColor = Color.Black
-                                )
-                            ) {
-                                Icon(Icons.Default.PlayArrow, contentDescription = "Play", modifier = Modifier.size(24.dp))
-                                Spacer(modifier = Modifier.width(8.dp))
-                                Text("Play", fontWeight = FontWeight.Bold, fontSize = 16.sp)
-                            }
-
-                            // Shuffle Button
-                            IconButton(
-                                onClick = {
-                                    if (albumTracks.isNotEmpty()) {
-                                        val shuffled = albumTracks.shuffled()
-                                        onTrackSelected(shuffled, 0)
-                                    }
-                                },
-                                modifier = Modifier
-                                    .size(48.dp)
-                                    .clip(CircleShape)
-                                    .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f))
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Default.Shuffle,
-                                    contentDescription = "Shuffle",
-                                    tint = MaterialTheme.colorScheme.onSurface
-                                )
-                            }
+            val cached = AlbumCache.getTracks(album.id)
+            if (!cached.isNullOrEmpty()) {
+                albumTracks = cached
+                isTracksLoading = false
+            } else {
+                isTracksLoading = true
+                var tracks = if (album.id.startsWith("spotify_")) {
+                    SpotifyRepository.getPlaylistTracks(album.id)
+                } else {
+                    val cleanId = album.id.removePrefix("yt_pl_").removePrefix("yt_")
+                    coroutineScope {
+                        val d1 = async(Dispatchers.IO) { InnerTubeEngine.getPlaylistTracks(cleanId) }
+                        val d2 = async(Dispatchers.IO) { MusicRepository.getAlbumDetails(album.id) }
+                        val d3 = async(Dispatchers.IO) { YouTubeRepository.getPlaylistTracks(cleanId) }
+                        val t1 = d1.await()
+                        if (t1.isNotEmpty()) t1 else {
+                            val t2 = d2.await()
+                            if (t2.isNotEmpty()) t2 else d3.await()
                         }
                     }
                 }
-
-                // Tile Song Cards (Matching Screenshot 1)
-                itemsIndexed(albumTracks) { index, track ->
-                    Surface(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 16.dp, vertical = 5.dp)
-                            .clickable { onTrackSelected(albumTracks, index) },
-                        shape = RoundedCornerShape(12.dp),
-                        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.35f)
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(10.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            AsyncImage(
-                                model = track.thumbnailUrl,
-                                contentDescription = track.title,
-                                contentScale = ContentScale.Crop,
-                                modifier = Modifier
-                                    .size(48.dp)
-                                    .clip(RoundedCornerShape(8.dp))
-                            )
-                            Spacer(modifier = Modifier.width(12.dp))
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(
-                                    text = track.title,
-                                    style = MaterialTheme.typography.bodyLarge,
-                                    fontWeight = FontWeight.SemiBold,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                                Spacer(modifier = Modifier.height(2.dp))
-                                Text(
-                                    text = "${track.artist} • ${album.title}",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                            }
-                            IconButton(onClick = { selectedOptionTrack = track }) {
-                                Icon(
-                                    imageVector = Icons.Default.MoreVert,
-                                    contentDescription = "Options",
-                                    tint = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                            }
-                        }
-                    }
+                if (tracks.isNotEmpty()) {
+                    albumTracks = tracks
+                    AlbumCache.putTracks(album.id, tracks)
                 }
+                isTracksLoading = false
             }
         }
     }
 
-    if (selectedOptionTrack != null) {
-        TrackOptionBottomSheet(
-            track = selectedOptionTrack,
-            onDismiss = { selectedOptionTrack = null }
+    var mixState by remember(album.id) { mutableStateOf<LyricMixState>(LyricMixState.Idle) }
+    var mixOrder by remember(album.id) { mutableStateOf<List<Track>?>(null) }
+    var automixWasOn by remember(album.id) { mutableStateOf(false) }
+    val scope = rememberCoroutineScope()
+
+    if (isTracksLoading) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(MaterialTheme.colorScheme.background),
+            contentAlignment = Alignment.Center
+        ) {
+            LyraWaveformLoading(maxHeight = 36.dp)
+        }
+    } else {
+        val shownTracks = mixOrder ?: albumTracks
+        val appleTracks = remember(shownTracks) {
+            shownTracks.map { trk ->
+                AppleTrack(
+                    id = trk.id,
+                    title = trk.title,
+                    artist = trk.artist,
+                    art = trk.thumbnailUrl,
+                    explicit = false,
+                    plays = null,
+                    saved = LikedSongsManager.isLiked(trk)
+                )
+            }
+        }
+
+        val albumUi = AlbumUi(
+            title = displayAlbum.title,
+            artist = displayAlbum.artist,
+            artistAvatar = coverUrl,
+            meta = "${displayAlbum.year} • ${shownTracks.size} songs",
+            art = coverUrl,
+            seed = dominantColors.primary,
+            tracks = appleTracks,
+            footer = "℗ ${displayAlbum.year} Lyra Music Records"
+        )
+
+        val hazeState = remember { HazeState() }
+        val inLibrary = LikedAlbumsManager.isLiked(displayAlbum)
+
+        AlbumScreen(
+            album = albumUi,
+            inLibrary = inLibrary,
+            nowPlayingId = QueueManager.currentTrack?.id,
+            isPlaying = true,
+            haze = hazeState,
+            accent = dominantColors.accent,
+            onBack = onBack,
+            onPlayPause = {
+                if (shownTracks.isNotEmpty()) onTrackSelected(shownTracks, 0)
+            },
+            onShuffle = {
+                // shuffle breaks the word chain, so turn the mix off
+                LyricLinkStore.clear(); mixOrder = null
+                if (!automixWasOn) SettingsManager.isAutomixEnabled = false
+                mixState = LyricMixState.Idle
+                if (albumTracks.isNotEmpty()) onTrackSelected(albumTracks.shuffled(), 0)
+            },
+            onToggleLibrary = { LikedAlbumsManager.toggleLike(displayAlbum) },
+            onTrackClick = { appleTrack ->
+                val foundIndex = shownTracks.indexOfFirst { it.id == appleTrack.id }
+                if (foundIndex != -1) onTrackSelected(shownTracks, foundIndex)
+            },
+            lyricMix = if (albumTracks.size >= 2) {
+                {
+                    val isBestPartActive = BestPartAutomixManager.isBestPartAutomixActive
+                    BestPartMixRow(
+                        isActive = isBestPartActive,
+                        songCount = albumTracks.size,
+                        onClick = {
+                            if (isBestPartActive) {
+                                BestPartAutomixManager.stopBestPartAutomix()
+                            } else {
+                                BestPartAutomixManager.startBestPartAutomix(shownTracks, 0, onTrackSelected)
+                            }
+                        }
+                    )
+                }
+            } else null
         )
     }
 }

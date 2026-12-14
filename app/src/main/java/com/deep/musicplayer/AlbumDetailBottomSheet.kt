@@ -96,7 +96,7 @@ fun AlbumDetailBottomSheet(
                         .height(180.dp),
                     horizontalAlignment = Alignment.CenterHorizontally
                 ) {
-                    CircularProgressIndicator(color = Color(0xFFFA2D48))
+                    CircularProgressIndicator(color = MaterialTheme.colorScheme.primary)
                     Spacer(modifier = Modifier.height(8.dp))
                     Text("Loading tracks...")
                 }

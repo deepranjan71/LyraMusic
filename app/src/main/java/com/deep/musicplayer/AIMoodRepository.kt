@@ -85,9 +85,7 @@ object AIMoodRepository {
         val combinedTracks = (tracks1 + tracks2).distinctBy { it.id }.shuffled()
         val topTracks = if (combinedTracks.isNotEmpty()) combinedTracks.take(20) else emptyList()
 
-        val cover = topTracks.firstOrNull()?.thumbnailUrl.orEmpty().ifBlank {
-            "https://c.saavncdn.com/artists/Arijit_Singh_002_20230323062147_500x500.jpg"
-        }
+        val cover = topTracks.firstOrNull()?.thumbnailUrl.orEmpty()
 
         Album(
             id = "ai_mood_${mood.id}",
@@ -101,9 +99,7 @@ object AIMoodRepository {
 
     suspend fun generateCustomPromptPlaylist(prompt: String): Album = withContext(Dispatchers.IO) {
         val tracks = MusicRepository.search("$prompt Bollywood Hits")
-        val cover = tracks.firstOrNull()?.thumbnailUrl.orEmpty().ifBlank {
-            "https://c.saavncdn.com/artists/Justin_Bieber_500x500.jpg"
-        }
+        val cover = tracks.firstOrNull()?.thumbnailUrl.orEmpty()
 
         Album(
             id = "ai_prompt_${prompt.hashCode()}",

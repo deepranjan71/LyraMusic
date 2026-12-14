@@ -1,11 +1,12 @@
 package com.deep.musicplayer
 
 import android.content.Context
+import android.util.Log
 import androidx.compose.runtime.mutableStateOf
 import com.google.gson.Gson
-import com.google.gson.reflect.TypeToken
 
 object LikedSongsManager {
+    private const val TAG = "LikedSongsManager"
     private const val PREF_NAME = "liked_songs_prefs"
     private const val KEY_LIKED = "liked_tracks_list"
 
@@ -13,6 +14,7 @@ object LikedSongsManager {
         private set
 
     private var appContext: Context? = null
+    private val gson = Gson()
 
     fun init(context: Context) {
         appContext = context.applicationContext
@@ -20,14 +22,16 @@ object LikedSongsManager {
     }
 
     private fun loadLikedSongs() {
-        appContext?.let {
-            val prefs = it.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+        appContext?.let { ctx ->
+            val prefs = ctx.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
             val json = prefs.getString(KEY_LIKED, null)
-            if (json != null) {
+            if (!json.isNullOrBlank()) {
                 try {
-                    val type = object : TypeToken<List<Track>>() {}.type
-                    likedTracks.value = Gson().fromJson(json, type)
+                    val array = gson.fromJson(json, Array<Track>::class.java)
+                    likedTracks.value = array?.toList() ?: emptyList()
+                    Log.d(TAG, "Successfully loaded ${likedTracks.value.size} liked tracks from disk")
                 } catch (e: Exception) {
+                    Log.e(TAG, "Error loading liked tracks: ${e.message}", e)
                     likedTracks.value = emptyList()
                 }
             }
@@ -35,10 +39,15 @@ object LikedSongsManager {
     }
 
     private fun persist() {
-        appContext?.let {
-            val prefs = it.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
-            val gson = Gson()
-            prefs.edit().putString(KEY_LIKED, gson.toJson(likedTracks.value)).apply()
+        appContext?.let { ctx ->
+            try {
+                val prefs = ctx.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+                val json = gson.toJson(likedTracks.value)
+                prefs.edit().putString(KEY_LIKED, json).commit()
+                Log.d(TAG, "Successfully committed ${likedTracks.value.size} liked tracks to disk")
+            } catch (e: Exception) {
+                Log.e(TAG, "Error persisting liked tracks: ${e.message}", e)
+            }
         }
     }
 
@@ -55,5 +64,17 @@ object LikedSongsManager {
         }
         likedTracks.value = current
         persist()
+    }
+
+    fun syncFromYouTube(tracks: List<Track>) {
+        if (tracks.isEmpty()) return
+        val current = likedTracks.value.toMutableList()
+        val existingIds = current.map { it.id }.toSet()
+        val newTracks = tracks.filter { it.id !in existingIds }
+        if (newTracks.isNotEmpty()) {
+            current.addAll(0, newTracks)
+            likedTracks.value = current
+            persist()
+        }
     }
 }

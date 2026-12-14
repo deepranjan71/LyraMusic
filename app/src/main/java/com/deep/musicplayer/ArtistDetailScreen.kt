@@ -1,28 +1,20 @@
 package com.deep.musicplayer
 
 import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.LazyRow
-import androidx.compose.foundation.lazy.itemsIndexed
-import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.ArrowBack
-import androidx.compose.material.icons.filled.MoreVert
-import androidx.compose.material.icons.filled.PlayArrow
-import androidx.compose.material3.*
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
-import androidx.compose.ui.layout.ContentScale
-import androidx.compose.ui.text.font.FontWeight
-import kotlinx.coroutines.launch
-import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
-import coil.compose.AsyncImage
+import com.deep.musicplayer.data.innertube.ParsedArtistPage
+import com.deep.musicplayer.data.innertube.toArtist
+import com.deep.musicplayer.ui.applemusic.AppleTrack
+import com.deep.musicplayer.ui.applemusic.ArtistScreen
+import com.deep.musicplayer.ui.applemusic.ArtistUi
+import dev.chrisbanes.haze.HazeState
 
 @Composable
 fun ArtistDetailScreen(
@@ -32,373 +24,163 @@ fun ArtistDetailScreen(
     onAlbumSelected: (Album) -> Unit = {},
     onArtistSelected: (Artist) -> Unit = {}
 ) {
-    val coroutineScope = rememberCoroutineScope()
-    var artistCatalog by remember { mutableStateOf(ArtistCatalog()) }
-    var isLoading by remember { mutableStateOf(true) }
-    var selectedOptionTrack by remember { mutableStateOf<Track?>(null) }
+    val context = LocalContext.current
+    val cachedPage = remember(artist.name) { ArtistPageCache.getPage(artist.name) }
+    val cachedCatalog = remember(artist.name) { ArtistPageCache.getCatalog(artist.name) }
 
-    LaunchedEffect(artist.name) {
-        isLoading = true
-        artistCatalog = MusicRepository.getArtistCatalog(artist.name)
+    var parsedPage by remember(artist.name) { mutableStateOf<ParsedArtistPage?>(cachedPage) }
+    var artistCatalog by remember(artist.name) { mutableStateOf(cachedCatalog ?: ArtistCatalog()) }
+    var isLoading by remember(artist.name) { mutableStateOf(cachedPage == null && cachedCatalog == null) }
+
+    val isFollowed = FollowedArtistsManager.isFollowed(artist.name)
+
+    LaunchedEffect(artist.name, artist.id) {
+        if (cachedPage == null && cachedCatalog == null) {
+            isLoading = true
+        }
+
+        val page = MusicRepository.getArtistPageByNameOrId(artist.name, artist.id)
+        if (page != null) {
+            parsedPage = page
+            ArtistPageCache.putPage(artist.name, page)
+        }
+        val catalog = MusicRepository.getArtistCatalog(artist.name)
+        if (catalog.topSongs.isNotEmpty() || catalog.albums.isNotEmpty()) {
+            artistCatalog = catalog
+            ArtistPageCache.putCatalog(artist.name, catalog)
+        }
+
         isLoading = false
     }
 
-    val topSongs = artistCatalog.topSongs
-    val albums = artistCatalog.albums
-    val bio = artistCatalog.bio
+    val page = parsedPage
+    val topSongs = page?.topSongs?.ifEmpty { artistCatalog.topSongs } ?: artistCatalog.topSongs
+    val albums = page?.albums?.ifEmpty { artistCatalog.albums } ?: artistCatalog.albums
+    val singles = page?.singles?.ifEmpty { artistCatalog.singles } ?: artistCatalog.singles
+    val featured = page?.featuredPlaylists?.ifEmpty { artistCatalog.featuredOn } ?: artistCatalog.featuredOn
+    val similar = page?.similarArtists?.map { it.toArtist() }?.ifEmpty { artistCatalog.similarArtists } ?: artistCatalog.similarArtists
 
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .background(MaterialTheme.colorScheme.background)
-    ) {
-        // Top Navigation Bar
-        Row(
+    val knownTrack = topSongs.firstOrNull()?.title
+
+    val artworkRepo = remember { ArtworkRepository.getInstance(context) }
+    val artistArtState by rememberArtistArt(artworkRepo, artist.name, knownTrack = knownTrack, fallbackUrl = artist.imageUrl.takeIf { it.isNotBlank() })
+    val photoUrl = page?.photoUrl ?: artistArtState?.url ?: artist.imageUrl
+
+    val dominantColors = rememberDominantColors(
+        context = context,
+        artworkUri = photoUrl,
+        defaultColors = DominantColors(primary = Color(0xFF1E293B), accent = Color(0xFF1ED760))
+    )
+
+    if (isLoading) {
+        Box(
             modifier = Modifier
-                .fillMaxWidth()
-                .statusBarsPadding()
-                .padding(8.dp),
-            verticalAlignment = Alignment.CenterVertically
+                .fillMaxSize()
+                .background(MaterialTheme.colorScheme.background),
+            contentAlignment = Alignment.Center
         ) {
-            IconButton(onClick = onBack) {
-                Icon(imageVector = Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back")
-            }
-            Text(
-                text = artist.name,
-                style = MaterialTheme.typography.titleLarge,
-                fontWeight = FontWeight.Bold,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.weight(1f)
+            LyraWaveformLoading(maxHeight = 36.dp)
+        }
+    } else {
+        val libraryTracks = LikedSongsManager.likedTracks.value.filter { it.artist.contains(artist.name, ignoreCase = true) }
+        val libraryAlbums = libraryTracks.map { trk ->
+            Album(
+                id = trk.id,
+                title = trk.title,
+                artist = trk.artist,
+                coverUrl = trk.thumbnailUrl,
+                year = "From your library"
+            )
+        }.distinctBy { it.title }
+
+        val appleTracks = topSongs.map { trk ->
+            AppleTrack(
+                id = trk.id,
+                title = trk.title,
+                artist = trk.artist,
+                art = trk.thumbnailUrl,
+                explicit = false,
+                plays = null,
+                saved = LikedSongsManager.isLiked(trk)
             )
         }
 
-        if (isLoading) {
-            Column(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .padding(16.dp),
-                horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(16.dp)
-            ) {
-                Box(
-                    modifier = Modifier
-                        .size(160.dp)
-                        .shimmerEffect(CircleShape)
-                )
-                Box(
-                    modifier = Modifier
-                        .width(180.dp)
-                        .height(28.dp)
-                        .shimmerEffect(RoundedCornerShape(8.dp))
-                )
-                Box(
-                    modifier = Modifier
-                        .width(200.dp)
-                        .height(42.dp)
-                        .shimmerEffect(RoundedCornerShape(20.dp))
-                )
-                Spacer(modifier = Modifier.height(10.dp))
-                repeat(4) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Box(
-                            modifier = Modifier
-                                .size(52.dp)
-                                .shimmerEffect(RoundedCornerShape(8.dp))
-                        )
-                        Spacer(modifier = Modifier.width(12.dp))
-                        Column(modifier = Modifier.weight(1f)) {
-                            Box(
-                                modifier = Modifier
-                                    .fillMaxWidth(0.6f)
-                                    .height(16.dp)
-                                    .shimmerEffect(RoundedCornerShape(4.dp))
-                            )
-                            Spacer(modifier = Modifier.height(6.dp))
-                            Box(
-                                modifier = Modifier
-                                    .fillMaxWidth(0.3f)
-                                    .height(12.dp)
-                                    .shimmerEffect(RoundedCornerShape(4.dp))
-                            )
-                        }
-                    }
-                }
+        val yearRegex = Regex("\\b(19\\d{2}|20\\d{2})\\b")
+        val allAlbums = albums
+            .distinctBy { it.title.lowercase().trim() }
+            .sortedByDescending { album ->
+                yearRegex.find(album.year.ifBlank { album.title })?.value?.toIntOrNull() ?: 0
             }
-        } else {
-            LazyColumn(
-                modifier = Modifier.fillMaxSize(),
-                contentPadding = PaddingValues(bottom = 120.dp)
-            ) {
-                // 1. Header Section
-                item(key = "artist_header") {
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(16.dp),
-                        horizontalAlignment = Alignment.CenterHorizontally
-                    ) {
-                        AsyncImage(
-                            model = artist.imageUrl,
-                            contentDescription = artist.name,
-                            contentScale = ContentScale.Crop,
-                            modifier = Modifier
-                                .size(180.dp)
-                                .clip(CircleShape)
-                        )
-                        Spacer(modifier = Modifier.height(16.dp))
-                        Text(
-                            text = artist.name,
-                            style = MaterialTheme.typography.headlineMedium,
-                            fontWeight = FontWeight.Bold,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                        Text(
-                            text = "Discography & Top Hits",
-                            style = MaterialTheme.typography.titleSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                        Spacer(modifier = Modifier.height(20.dp))
 
-                        Row(
-                            horizontalArrangement = Arrangement.spacedBy(10.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Button(
-                                onClick = {
-                                    if (topSongs.isNotEmpty()) {
-                                        onTrackSelected(topSongs, 0)
-                                    }
-                                }
-                            ) {
-                                Icon(Icons.Default.PlayArrow, contentDescription = "Play")
-                                Spacer(modifier = Modifier.width(6.dp))
-                                Text("Play Hits")
-                            }
-
-                            OutlinedButton(
-                                onClick = {
-                                    coroutineScope.launch {
-                                        val radioTracks = RecommendationEngine.generateArtistRadio(artist.name)
-                                        if (radioTracks.isNotEmpty()) {
-                                            onTrackSelected(radioTracks, 0)
-                                        }
-                                    }
-                                }
-                            ) {
-                                Text("📻 Start Radio", fontWeight = FontWeight.Bold)
-                            }
-                        }
-                    }
-                }
-
-                // 2. Short Artist Biography Card (if available)
-                if (bio.isNotBlank()) {
-                    val shortBio = if (bio.length > 180) bio.take(180).trim() + "..." else bio
-                    item(key = "artist_bio_section") {
-                        Card(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(horizontal = 16.dp, vertical = 6.dp),
-                            shape = RoundedCornerShape(12.dp),
-                            colors = CardDefaults.cardColors(
-                                containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.35f)
-                            )
-                        ) {
-                            Column(modifier = Modifier.padding(12.dp)) {
-                                Text(
-                                    text = "About ${artist.name}",
-                                    style = MaterialTheme.typography.titleSmall,
-                                    fontWeight = FontWeight.Bold,
-                                    modifier = Modifier.padding(bottom = 4.dp)
-                                )
-                                Text(
-                                    text = shortBio,
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    maxLines = 3,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                            }
-                        }
-                        Spacer(modifier = Modifier.height(8.dp))
-                    }
-                }
-
-                // 3a. Fans Also Like / Similar Artists Carousel
-                val similarArtists = artistCatalog.similarArtists
-                if (similarArtists.isNotEmpty()) {
-                    item(key = "similar_artists_section") {
-                        Text(
-                            text = "Fans Also Like",
-                            style = MaterialTheme.typography.titleLarge,
-                            fontWeight = FontWeight.Bold,
-                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp)
-                        )
-
-                        LazyRow(
-                            contentPadding = PaddingValues(horizontal = 16.dp),
-                            horizontalArrangement = Arrangement.spacedBy(16.dp),
-                            modifier = Modifier.padding(bottom = 16.dp)
-                        ) {
-                            itemsIndexed(
-                                items = similarArtists,
-                                key = { index, simArtist -> "sim_${simArtist.id}_$index" }
-                            ) { _, simArtist ->
-                                Column(
-                                    modifier = Modifier
-                                        .width(96.dp)
-                                        .clickable { onArtistSelected(simArtist) },
-                                    horizontalAlignment = Alignment.CenterHorizontally
-                                ) {
-                                    AsyncImage(
-                                        model = simArtist.imageUrl,
-                                        contentDescription = simArtist.name,
-                                        contentScale = ContentScale.Crop,
-                                        modifier = Modifier
-                                            .size(96.dp)
-                                            .clip(CircleShape)
-                                    )
-                                    Spacer(modifier = Modifier.height(6.dp))
-                                    Text(
-                                        text = simArtist.name,
-                                        style = MaterialTheme.typography.bodySmall,
-                                        fontWeight = FontWeight.Medium,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis
-                                    )
-                                }
-                            }
-                        }
-                    }
-                }
-
-                // 3b. Albums & Singles Carousel
-                if (albums.isNotEmpty()) {
-                    item(key = "artist_albums_section") {
-                        Text(
-                            text = "Albums & Singles",
-                            style = MaterialTheme.typography.titleLarge,
-                            fontWeight = FontWeight.Bold,
-                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp)
-                        )
-
-                        LazyRow(
-                            contentPadding = PaddingValues(horizontal = 16.dp),
-                            horizontalArrangement = Arrangement.spacedBy(14.dp),
-                            modifier = Modifier.padding(bottom = 20.dp)
-                        ) {
-                            itemsIndexed(
-                                items = albums,
-                                key = { index, alb -> "alb_${alb.id}_$index" }
-                            ) { _, alb ->
-                                Column(
-                                    modifier = Modifier
-                                        .width(140.dp)
-                                        .clickable { onAlbumSelected(alb) }
-                                ) {
-                                    Card(
-                                        shape = RoundedCornerShape(12.dp),
-                                        elevation = CardDefaults.cardElevation(defaultElevation = 3.dp),
-                                        modifier = Modifier
-                                            .size(140.dp)
-                                            .aspectRatio(1f)
-                                    ) {
-                                        AsyncImage(
-                                            model = alb.coverUrl,
-                                            contentDescription = alb.title,
-                                            contentScale = ContentScale.Crop,
-                                            modifier = Modifier.fillMaxSize()
-                                        )
-                                    }
-                                    Spacer(modifier = Modifier.height(6.dp))
-                                    Text(
-                                        text = alb.title,
-                                        style = MaterialTheme.typography.bodyMedium,
-                                        fontWeight = FontWeight.SemiBold,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis
-                                    )
-                                    if (alb.year.isNotBlank()) {
-                                        Text(
-                                            text = alb.year,
-                                            style = MaterialTheme.typography.bodySmall,
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                                        )
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-
-                // 4. Top Popular Songs List
-                item(key = "artist_songs_header") {
-                    Text(
-                        text = "Popular Songs",
-                        style = MaterialTheme.typography.titleLarge,
-                        fontWeight = FontWeight.Bold,
-                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp)
-                    )
-                }
-
-                itemsIndexed(
-                    items = topSongs,
-                    key = { index, track -> "artist_${track.id}_$index" }
-                ) { index, track ->
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clickable { onTrackSelected(topSongs, index) }
-                            .padding(horizontal = 16.dp, vertical = 10.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        AsyncImage(
-                            model = track.thumbnailUrl,
-                            contentDescription = track.title,
-                            contentScale = ContentScale.Crop,
-                            modifier = Modifier
-                                .size(52.dp)
-                                .clip(RoundedCornerShape(8.dp))
-                        )
-                        Spacer(modifier = Modifier.width(12.dp))
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = track.title,
-                                style = MaterialTheme.typography.bodyLarge,
-                                fontWeight = FontWeight.SemiBold,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                            Text(
-                                text = track.artist,
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                        }
-                        IconButton(onClick = { selectedOptionTrack = track }) {
-                            Icon(
-                                imageVector = Icons.Default.MoreVert,
-                                contentDescription = "Options",
-                                tint = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                        }
-                    }
-                }
+        val allSingles = singles
+            .distinctBy { it.title.lowercase().trim() }
+            .sortedByDescending { single ->
+                yearRegex.find(single.year.ifBlank { single.title })?.value?.toIntOrNull() ?: 0
             }
+
+        val latestReleaseAppleTrack = page?.latestRelease?.let { trk ->
+            AppleTrack(
+                id = trk.id,
+                title = trk.title,
+                artist = page.name.ifBlank { artist.name },
+                art = trk.thumbnailUrl,
+                explicit = false,
+                plays = null,
+                saved = LikedSongsManager.isLiked(trk)
+            )
         }
-    }
 
-    if (selectedOptionTrack != null) {
-        TrackOptionBottomSheet(
-            track = selectedOptionTrack,
-            onDismiss = { selectedOptionTrack = null }
+        val topRecentAlbum = allAlbums.firstOrNull() ?: allSingles.firstOrNull() ?: artistCatalog.recentRelease
+
+        val artistUi = ArtistUi(
+            name = page?.name?.ifBlank { artist.name } ?: artist.name,
+            monthlyListeners = page?.monthlyListeners ?: "Popular Artist",
+            photo = photoUrl,
+            avatar = photoUrl,
+            seed = dominantColors.primary,
+            likedCount = libraryTracks.size,
+            following = isFollowed,
+            popular = appleTracks,
+            latestRelease = latestReleaseAppleTrack,
+            recentAlbum = topRecentAlbum,
+            albums = allAlbums,
+            singles = allSingles,
+            fromLibrary = libraryAlbums,
+            featuredOn = featured,
+            artistPlaylists = artistCatalog.artistPlaylists,
+            similarArtists = similar,
+            bio = page?.description?.ifBlank { artistCatalog.bio } ?: artistCatalog.bio
+        )
+
+        val hazeState = remember { HazeState() }
+
+        ArtistScreen(
+            artist = artistUi,
+            albums = artistUi.albums,
+            nowPlayingId = QueueManager.currentTrack?.id,
+            isPlaying = true,
+            haze = hazeState,
+            accent = dominantColors.accent,
+            onBack = onBack,
+            onPlayPause = {
+                if (topSongs.isNotEmpty()) {
+                    onTrackSelected(topSongs, 0)
+                }
+            },
+            onShuffle = {
+                if (topSongs.isNotEmpty()) {
+                    onTrackSelected(topSongs.shuffled(), 0)
+                }
+            },
+            onToggleFollow = { FollowedArtistsManager.toggleFollow(artist) },
+            onTrackClick = { appleTrack ->
+                val foundIndex = topSongs.indexOfFirst { it.id == appleTrack.id }
+                if (foundIndex != -1) {
+                    onTrackSelected(topSongs, foundIndex)
+                }
+            },
+            onAlbumClick = onAlbumSelected,
+            onArtistClick = onArtistSelected
         )
     }
 }

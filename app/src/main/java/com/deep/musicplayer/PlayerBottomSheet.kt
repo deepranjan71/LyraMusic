@@ -218,7 +218,7 @@ fun FullScreenPlayer(
                         .background(Color.DarkGray)
                 ) {
                     AsyncImage(
-                        model = currentTrack.thumbnailUrl.ifBlank { "https://www.jiosaavn.com/_i/3.0/artist-default-music.png" },
+                        model = currentTrack.thumbnailUrl,
                         contentDescription = currentTrack.title,
                         contentScale = ContentScale.Crop,
                         modifier = Modifier.fillMaxSize()

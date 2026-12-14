@@ -29,12 +29,14 @@ import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.time.Year
 import java.util.TreeMap
 
 object HomeCache {
     private const val TAG = "HomeCache"
     private const val MAX_AGE_MS = 30 * 60 * 1000L
     private const val FILE_NAME = "home_cache_v1.json"
+    private fun currentYear(): Int = runCatching { Year.now().value }.getOrDefault(2026)
 
     private val REQUESTED_GENRES = listOf(
         "Chill", "Commute", "Energize", "Feel Good", "Pop",
@@ -42,7 +44,7 @@ object HomeCache {
     )
 
     // Dynamic chart browse targets that rotate/refresh to always get latest
-    private val DYNAMIC_CHART_BROWSE_IDS = listOf(
+    val DYNAMIC_CHART_BROWSE_IDS = listOf(
         "FEmusic_charts",
         "FEmusic_new_releases",
         "VLPL4fGSI1pDJn3-u4DAxMCEb3Rfc9vI549S", // Global Top 100
@@ -135,12 +137,13 @@ object HomeCache {
                     safe { loadSpeedDial() }
 
                     // Phase 2: Primary Feeds (Top Charts & Today's Global Hits)
+                    val year = currentYear()
                     coroutineScope {
                         val c = launch { safe { streamInto(0, chartBrowseTarget) } }
-                        val h = launch { safe { fetchTrendingPlaylistsSlot(1, "Today's Global Hits", "Today's Global Hits 2025") } }
+                        val h = launch { safe { fetchTrendingPlaylistsSlot(1, "Today's Global Hits", "Today's Global Hits $year") } }
                         val t1 = launch { safe { fetchTrendingPlaylistsSlot(2, "Today's Top Hits", "YouTube Music Today's Hits") } }
-                        val t2 = launch { safe { fetchTrendingPlaylistsSlot(3, "Bollywood & Hindi Hits", "Bollywood Top Hits 2025") } }
-                        val t3 = launch { safe { fetchTrendingPlaylistsSlot(4, "Billboard & Global Pop", "Billboard Hot 100 2025") } }
+                        val t2 = launch { safe { fetchTrendingPlaylistsSlot(3, "Bollywood & Hindi Hits", "Bollywood Top Hits $year") } }
+                        val t3 = launch { safe { fetchTrendingPlaylistsSlot(4, "Billboard & Global Pop", "Billboard Hot 100 $year") } }
                         c.join(); h.join(); t1.join(); t2.join(); t3.join()
                     }
 
@@ -171,7 +174,7 @@ object HomeCache {
     // ---------------- loaders ----------------
 
     // New public method for refresh-only (e.g., pull-to-refresh)
-    suspend fun refresh() {
+    suspend fun refresh() = coroutineScope {
         load(force = true, isColdStart = false)
         // Also trigger a fresh chart fetch slot (slot 0) after home shelves load
         try { launch { safe { refreshChartsOnly() } } } catch (_: Exception) { /* best-effort */ }
@@ -180,12 +183,13 @@ object HomeCache {
     /** Best-effort refresh only of the chart/playlist slots (slot 0). Does not clear other genre/home data. */
     private suspend fun refreshChartsOnly() {
         try {
+            val year = currentYear()
             coroutineScope {
                 val c = launch { safe { streamInto(0, "FEmusic_charts") } }
-                val h = launch { safe { fetchTrendingPlaylistsSlot(1, "Today's Global Hits", "Today's Global Hits 2025") } }
+                val h = launch { safe { fetchTrendingPlaylistsSlot(1, "Today's Global Hits", "Today's Global Hits $year") } }
                 val t1 = launch { safe { fetchTrendingPlaylistsSlot(2, "Today's Top Hits", "YouTube Music Today's Hits") } }
-                val t2 = launch { safe { fetchTrendingPlaylistsSlot(3, "Bollywood & Hindi Hits", "Bollywood Top Hits 2025") } }
-                val t3 = launch { safe { fetchTrendingPlaylistsSlot(4, "Billboard & Global Pop", "Billboard Hot 100 2025") } }
+                val t2 = launch { safe { fetchTrendingPlaylistsSlot(3, "Bollywood & Hindi Hits", "Bollywood Top Hits $year") } }
+                val t3 = launch { safe { fetchTrendingPlaylistsSlot(4, "Billboard & Global Pop", "Billboard Hot 100 $year") } }
                 c.join(); h.join(); t1.join(); t2.join(); t3.join()
             }
         } catch (_: Exception) { /* ignore */ }
@@ -286,29 +290,34 @@ object HomeCache {
 
     /** Fresh trending-playlists fetcher used by MusicRepository.getTrendingYouTubePlaylists. */
     suspend fun fetchTrendingPlaylistsForCategory(categoryTitle: String, query: String): List<PlaylistTile> {
-        // Pick a fresh sub-query so each call surfaces new playlists (rotating categories):
-        // Strategy: if user asked for "New Releases" we ask for "Today's Global Hits 2025"
-        // otherwise we pick from a rotating small set of trending queries to always surface new lists.
+        val year = currentYear()
         val categoryMap = mapOf(
             "New Releases" to listOf(
-                "Today's Global Hits 2026 YouTube Music",
-                "Today's Global Hits 2024 YouTube Music",
-                "Today's New Music 2025 YouTube Music",
+                "Today's Global Hits $year YouTube Music",
+                "Today's Global Hits ${year - 1} YouTube Music",
+                "Today's New Music $year YouTube Music",
                 "New Music Daily YouTube Music"
             ),
             "Trending" to listOf(
-                "Today's Global Hits 2025 YouTube Music",
-                "Today's Top Hits 2026 YouTube Music",
+                "Today's Global Hits $year YouTube Music",
+                "Today's Top Hits $year YouTube Music",
                 "Top Searched Today YouTube Music",
-                "Most Popular This Week 2025 YouTube Music",
-                "Trending Now YouTube Music 2025"
+                "Most Popular This Week $year YouTube Music",
+                "Trending Now YouTube Music $year"
             )
         )
         val pool = categoryMap[categoryTitle] ?: categoryMap["Trending"] ?: listOf(query)
         return withTimeoutOrNull(8000L) { YouTubeRepository.searchPlaylists(pool.random()) }
-            ?.filterNotNull()
             ?.take(12)
-            ?.distinctBy { it.browseId }
+            ?.distinctBy { it.id }
+            ?.map { album ->
+                PlaylistTile(
+                    title = album.title,
+                    subtitle = album.artist,
+                    browseId = album.id,
+                    thumbnailUrl = album.coverUrl
+                )
+            }
             ?: emptyList()
     }
 

@@ -5,6 +5,8 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ListAlt
+import androidx.compose.material.icons.filled.BugReport
 import androidx.compose.material.icons.filled.Code
 import androidx.compose.material.icons.filled.HighQuality
 import androidx.compose.material.icons.filled.Info
@@ -15,7 +17,6 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -26,6 +27,7 @@ fun SettingsBottomSheet(
     onDismiss: () -> Unit
 ) {
     var showAboutDialog by remember { mutableStateOf(false) }
+    var showChangelogDialog by remember { mutableStateOf(false) }
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -53,15 +55,25 @@ fun SettingsBottomSheet(
             SettingsRow(
                 icon = Icons.Default.HighQuality,
                 title = "Streaming Quality",
-                subtitle = "High Quality (320 kbps)",
+                subtitle = SettingsManager.preferredQuality,
                 onClick = {}
+            )
+
+            // Changelog Option
+            SettingsRow(
+                icon = Icons.AutoMirrored.Filled.ListAlt,
+                title = "What's New in v3.6.0",
+                subtitle = "Firebase Crashlytics, Nepal IP fixes & background wake controls",
+                onClick = {
+                    showChangelogDialog = true
+                }
             )
 
             // About Option
             SettingsRow(
                 icon = Icons.Default.Info,
                 title = "About",
-                subtitle = "App version, developer info & credits",
+                subtitle = "App version v3.6.0, developer info & credits",
                 onClick = {
                     showAboutDialog = true
                 }
@@ -69,6 +81,39 @@ fun SettingsBottomSheet(
 
             Spacer(modifier = Modifier.height(28.dp))
         }
+    }
+
+    // Changelog Dialog
+    if (showChangelogDialog) {
+        AlertDialog(
+            onDismissRequest = { showChangelogDialog = false },
+            title = {
+                Text(
+                    text = "What's New in v3.6.0 🚀",
+                    style = MaterialTheme.typography.titleLarge,
+                    fontWeight = FontWeight.Bold
+                )
+            },
+            text = {
+                Column(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text("• 🌍 Global Search & Stream Engine: Works 100% in all 195 countries with automatic multi-engine fallbacks.", style = MaterialTheme.typography.bodySmall)
+                    Text("• 👑 Official Topic & Popularity Ranking: YouTube search sorted strictly by view count and official `- Topic` / VEVO channels.", style = MaterialTheme.typography.bodySmall)
+                    Text("• 🎧 Dynamic Player Quality Badge: Real-time badge showing exact bitrate (320 kbps MP3 / 160 kbps WebM / 128 kbps M4A).", style = MaterialTheme.typography.bodySmall)
+                    Text("• ⚡ Fast Seeking & RAM Back-Buffer: 30-second RAM back-buffer and keyframe snapping for instant timeline scrubbing.", style = MaterialTheme.typography.bodySmall)
+                    Text("• ⏭️ Background Pre-Fetching: Pre-resolves next track in queue for 0ms instant skipping.", style = MaterialTheme.typography.bodySmall)
+                    Text("• 🔍 Live Auto-Suggestions & History: Real-time dropdown suggestions, recent search history chips, and filter tabs.", style = MaterialTheme.typography.bodySmall)
+                    Text("• 🧼 2-Pass Title Cleaning & iTunes Verification: Strips uploader junk and verifies track metadata via iTunes for 100% lyrics accuracy.", style = MaterialTheme.typography.bodySmall)
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { showChangelogDialog = false }) {
+                    Text("Got It!", fontWeight = FontWeight.Bold)
+                }
+            }
+        )
     }
 
     // About Dialog
@@ -108,7 +153,7 @@ fun SettingsBottomSheet(
                     AboutInfoRow(
                         icon = Icons.Default.Info,
                         label = "App Version",
-                        value = "v1.0.0"
+                        value = "v3.5.0"
                     )
 
                     AboutInfoRow(

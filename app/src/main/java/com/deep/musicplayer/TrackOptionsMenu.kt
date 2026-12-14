@@ -1,34 +1,31 @@
 package com.deep.musicplayer
 
-import android.content.Intent
+import android.content.Context
 import android.widget.Toast
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
-import androidx.compose.material.icons.filled.Favorite
-import androidx.compose.material.icons.filled.FavoriteBorder
-import androidx.compose.material.icons.filled.PlaylistAdd
-import androidx.compose.material.icons.filled.Queue
-import androidx.compose.material.icons.filled.Share
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.vector.ImageVector
-import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import coil.compose.AsyncImage
+import com.deep.musicplayer.ui.applemusic.SongMenuActions
+import com.deep.musicplayer.ui.applemusic.SongMenuContext
+import com.deep.musicplayer.ui.applemusic.SongMenuHost
+import com.deep.musicplayer.ui.applemusic.SongMenuState
+import com.deep.musicplayer.ui.applemusic.shareTrack
+import java.util.Locale
 
-@OptIn(ExperimentalMaterial3Api::class)
+/**
+ * Universal Apple Music 3-Dot Song Menu Sheet - Delegates to SongMenuHost
+ * Fully wired across all screens: Search, Library, Home, Artist, Album, Queue, ExpandablePlayer.
+ */
 @Composable
 fun TrackOptionBottomSheet(
     track: Track?,
@@ -39,113 +36,99 @@ fun TrackOptionBottomSheet(
 
     var showPlaylistDialog by remember { mutableStateOf(false) }
     var showCreatePlaylistDialog by remember { mutableStateOf(false) }
+    var showSongCreditsDialog by remember { mutableStateOf(false) }
+    var showSpeedPitchDialog by remember { mutableStateOf(false) }
     var newPlaylistTitle by remember { mutableStateOf("") }
 
     val userPlaylists = PlaylistManager.playlists.value
-    val isLiked = LikedSongsManager.isLiked(track)
 
-    ModalBottomSheet(
-        onDismissRequest = onDismiss,
-        sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
-        containerColor = MaterialTheme.colorScheme.surface,
-        contentColor = MaterialTheme.colorScheme.onSurface
-    ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 20.dp, vertical = 12.dp)
-        ) {
-            // Track Header
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(bottom = 16.dp)
-            ) {
-                AsyncImage(
-                    model = track.thumbnailUrl,
-                    contentDescription = track.title,
-                    contentScale = ContentScale.Crop,
-                    modifier = Modifier
-                        .size(54.dp)
-                        .clip(RoundedCornerShape(10.dp))
-                )
-                Spacer(modifier = Modifier.width(14.dp))
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = track.title,
-                        style = MaterialTheme.typography.titleMedium,
-                        fontWeight = FontWeight.Bold,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                    Text(
-                        text = track.artist,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                }
-            }
-
-            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
-
-            Spacer(modifier = Modifier.height(8.dp))
-
-            // Option 1: Add to Playlist
-            TrackOptionRow(
-                icon = Icons.Default.PlaylistAdd,
-                title = "Add to Playlist",
-                onClick = {
-                    showPlaylistDialog = true
-                }
-            )
-
-            // Option 2: Add to Queue
-            TrackOptionRow(
-                icon = Icons.Default.Queue,
-                title = "Add to Up Next Queue",
-                onClick = {
-                    val currentList = QueueManager.currentQueue.toMutableList()
-                    currentList.add(track)
-                    QueueManager.setQueue(currentList, QueueManager.currentIndex.coerceAtLeast(0))
-                    Toast.makeText(context, "Added to Queue", Toast.LENGTH_SHORT).show()
-                    onDismiss()
-                }
-            )
-
-            // Option 3: Like / Favorite
-            TrackOptionRow(
-                icon = if (isLiked) Icons.Default.Favorite else Icons.Default.FavoriteBorder,
-                title = if (isLiked) "Remove from Liked Songs" else "Save to Liked Songs",
-                iconTint = if (isLiked) Color(0xFFFF2D55) else MaterialTheme.colorScheme.onSurface,
-                onClick = {
-                    LikedSongsManager.toggleLike(track)
-                    val msg = if (isLiked) "Removed from Liked Songs" else "Added to Liked Songs"
-                    Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
-                    onDismiss()
-                }
-            )
-
-            // Option 4: Share Track
-            TrackOptionRow(
-                icon = Icons.Default.Share,
-                title = "Share Song",
-                onClick = {
-                    val shareIntent = Intent(Intent.ACTION_SEND).apply {
-                        type = "text/plain"
-                        putExtra(Intent.EXTRA_SUBJECT, track.title)
-                        putExtra(Intent.EXTRA_TEXT, "Listen to \"${track.title}\" by ${track.artist} on Lyra!")
-                    }
-                    context.startActivity(Intent.createChooser(shareIntent, "Share Track"))
-                    onDismiss()
-                }
-            )
-
-            Spacer(modifier = Modifier.height(24.dp))
-        }
+    val songMenuState = remember {
+        SongMenuState().apply { show(track) }
     }
+
+    LaunchedEffect(track.id) {
+        songMenuState.show(track)
+    }
+
+    val actions = remember(track, context) {
+        SongMenuActions(
+            onPlayNext = { trk ->
+                QueueManager.addNext(trk)
+                Toast.makeText(context, "Playing next: ${trk.title}", Toast.LENGTH_SHORT).show()
+                onDismiss()
+            },
+            onPlayLast = { trk ->
+                QueueManager.addTrack(trk)
+                Toast.makeText(context, "Added to end of queue", Toast.LENGTH_SHORT).show()
+                onDismiss()
+            },
+            onAddToLibrary = { trk ->
+                if (!LikedSongsManager.isLiked(trk)) {
+                    LikedSongsManager.toggleLike(trk)
+                    Toast.makeText(context, "Added to Library", Toast.LENGTH_SHORT).show()
+                }
+                onDismiss()
+            },
+            onAddToPlaylist = { trk ->
+                showPlaylistDialog = true
+            },
+            onToggleFavorite = { trk ->
+                LikedSongsManager.toggleLike(trk)
+                val isFav = LikedSongsManager.isLiked(trk)
+                Toast.makeText(context, if (isFav) "Added to Favorites" else "Removed from Favorites", Toast.LENGTH_SHORT).show()
+                onDismiss()
+            },
+            onToggleDownload = { trk ->
+                if (DownloadedSongsManager.isDownloaded(trk)) {
+                    DownloadedSongsManager.removeDownloadedTrack(context, trk)
+                    Toast.makeText(context, "Removed download", Toast.LENGTH_SHORT).show()
+                } else {
+                    downloadTrackToDevice(context, trk)
+                    Toast.makeText(context, "Downloading ${trk.title}...", Toast.LENGTH_SHORT).show()
+                }
+                onDismiss()
+            },
+            onStartStation = { trk ->
+                val radioQueue = ArtistRadioQueue(artistName = trk.artist, initialTrack = trk)
+                QueueManager.setQueue(radioQueue)
+                Toast.makeText(context, "Started ${trk.artist} Radio", Toast.LENGTH_SHORT).show()
+                onDismiss()
+            },
+            onShare = { trk ->
+                shareTrack(context, trk)
+                onDismiss()
+            },
+            onViewCredits = { trk ->
+                showSongCreditsDialog = true
+            },
+            onSpeedPitch = { trk ->
+                showSpeedPitchDialog = true
+            },
+            onSuggestLess = { trk ->
+                showSongCreditsDialog = true
+            },
+            onDeleteFromLibrary = { trk ->
+                if (LikedSongsManager.isLiked(trk)) {
+                    LikedSongsManager.toggleLike(trk)
+                    Toast.makeText(context, "Deleted from Library", Toast.LENGTH_SHORT).show()
+                }
+                onDismiss()
+            }
+        )
+    }
+
+    SongMenuHost(
+        state = songMenuState,
+        actions = actions,
+        onDismiss = onDismiss,
+        contextFor = { trk ->
+            SongMenuContext(
+                inLibrary = LikedSongsManager.isLiked(trk),
+                isFavorite = LikedSongsManager.isLiked(trk),
+                isDownloaded = DownloadedSongsManager.isDownloaded(trk)
+            )
+        }
+    )
 
     // Select Playlist Dialog
     if (showPlaylistDialog) {
@@ -252,34 +235,113 @@ fun TrackOptionBottomSheet(
             }
         )
     }
-}
 
-@Composable
-private fun TrackOptionRow(
-    icon: ImageVector,
-    title: String,
-    iconTint: Color = MaterialTheme.colorScheme.onSurface,
-    onClick: () -> Unit
-) {
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clickable { onClick() }
-            .padding(vertical = 12.dp),
-        verticalAlignment = Alignment.CenterVertically
-    ) {
-        Icon(
-            imageVector = icon,
-            contentDescription = title,
-            tint = iconTint,
-            modifier = Modifier.size(24.dp)
+    // Song Credits & Details Dialog
+    if (showSongCreditsDialog) {
+        AlertDialog(
+            onDismissRequest = {
+                showSongCreditsDialog = false
+                onDismiss()
+            },
+            title = { Text("Song Credits & Details") },
+            text = {
+                Column(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text("Title: ${track.title}", fontWeight = FontWeight.Bold)
+                    Text("Artist: ${track.artist}")
+                    Text("Audio Quality: ${PlaybackQualityManager.currentBitrateText}")
+                    Text("Track ID: ${track.id}")
+                    Text("Audio Source: YouTube Music InnerTube Stream")
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    showSongCreditsDialog = false
+                    onDismiss()
+                }) {
+                    Text("Close")
+                }
+            }
         )
-        Spacer(modifier = Modifier.width(16.dp))
-        Text(
-            text = title,
-            style = MaterialTheme.typography.bodyLarge,
-            fontWeight = FontWeight.Medium,
-            color = MaterialTheme.colorScheme.onSurface
+    }
+
+    // Speed & DJ Pitch Controls Dialog
+    if (showSpeedPitchDialog) {
+        var speed by remember { mutableFloatStateOf(SettingsManager.playbackSpeed) }
+        var pitch by remember { mutableFloatStateOf(SettingsManager.playbackPitch) }
+
+        AlertDialog(
+            onDismissRequest = {
+                showSpeedPitchDialog = false
+                onDismiss()
+            },
+            title = { Text("Speed & DJ Pitch Controls", fontWeight = FontWeight.Bold) },
+            text = {
+                Column(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    Text("DJ Presets:", style = MaterialTheme.typography.titleSmall)
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        AssistChip(
+                            onClick = {
+                                speed = 1.25f; pitch = 1.25f
+                                SettingsManager.updatePlaybackParameters(1.25f, 1.25f)
+                            },
+                            label = { Text("⚡ Nightcore") }
+                        )
+                        AssistChip(
+                            onClick = {
+                                speed = 0.85f; pitch = 0.85f
+                                SettingsManager.updatePlaybackParameters(0.85f, 0.85f)
+                            },
+                            label = { Text("🌙 Vaporwave") }
+                        )
+                        AssistChip(
+                            onClick = {
+                                speed = 1.0f; pitch = 1.0f
+                                SettingsManager.updatePlaybackParameters(1.0f, 1.0f)
+                            },
+                            label = { Text("🎵 Normal") }
+                        )
+                    }
+
+                    Spacer(modifier = Modifier.height(8.dp))
+
+                    Text("Speed: ${String.format(Locale.US, "%.2fx", speed)}")
+                    Slider(
+                        value = speed,
+                        onValueChange = {
+                            speed = it
+                            SettingsManager.updatePlaybackParameters(speed, pitch)
+                        },
+                        valueRange = 0.5f..2.0f
+                    )
+
+                    Text("Pitch: ${String.format(Locale.US, "%.2fx", pitch)}")
+                    Slider(
+                        value = pitch,
+                        onValueChange = {
+                            pitch = it
+                            SettingsManager.updatePlaybackParameters(speed, pitch)
+                        },
+                        valueRange = 0.5f..2.0f
+                    )
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    showSpeedPitchDialog = false
+                    onDismiss()
+                }) {
+                    Text("Done")
+                }
+            }
         )
     }
 }

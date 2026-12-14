@@ -18,35 +18,46 @@ import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 
+import androidx.compose.ui.draw.drawWithCache
+import androidx.compose.runtime.remember
+
 fun Modifier.shimmerEffect(
     shape: Shape = RoundedCornerShape(12.dp)
 ): Modifier = composed {
     val transition = rememberInfiniteTransition(label = "shimmerTransition")
-    val translateAnim by transition.animateFloat(
+    val x by transition.animateFloat(
         initialValue = 0f,
-        targetValue = 1000f,
+        targetValue = 1f,
         animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 1200, easing = LinearEasing),
+            animation = tween(durationMillis = 900, easing = LinearEasing),
             repeatMode = RepeatMode.Restart
         ),
-        label = "shimmerTranslate"
+        label = "shimmerX"
     )
 
-    val shimmerColors = listOf(
-        Color(0xFF2C2C2E).copy(alpha = 0.6f),
-        Color(0xFF3A3A3C).copy(alpha = 0.9f),
-        Color(0xFF2C2C2E).copy(alpha = 0.6f)
-    )
-
-    val brush = Brush.linearGradient(
-        colors = shimmerColors,
-        start = Offset(translateAnim - 300f, translateAnim - 300f),
-        end = Offset(translateAnim, translateAnim)
-    )
+    val shimmerColors = remember {
+        listOf(
+            Color(0x992C2C2E),
+            Color(0xE63A3A3C),
+            Color(0x992C2C2E)
+        )
+    }
 
     this
         .clip(shape)
-        .background(brush)
+        .drawWithCache {
+            onDrawBehind {
+                val w = size.width
+                val start = -w + 2f * w * x
+                drawRect(
+                    Brush.linearGradient(
+                        colors = shimmerColors,
+                        start = Offset(start, 0f),
+                        end = Offset(start + w, size.height)
+                    )
+                )
+            }
+        }
 }
 
 @Composable
@@ -203,6 +214,28 @@ fun HomeSkeletonScreen() {
                     )
                 }
             }
+        }
+    }
+}
+
+@Composable
+fun LyricsSkeletonScreen(
+    modifier: Modifier = Modifier
+) {
+    Column(
+        modifier = modifier
+            .fillMaxWidth()
+            .padding(horizontal = 24.dp, vertical = 20.dp),
+        verticalArrangement = Arrangement.spacedBy(16.dp)
+    ) {
+        val widths = listOf(0.75f, 0.90f, 0.60f, 0.85f, 0.70f, 0.95f, 0.65f, 0.80f)
+        widths.forEach { fraction ->
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth(fraction)
+                    .height(28.dp)
+                    .shimmerEffect(RoundedCornerShape(8.dp))
+            )
         }
     }
 }
