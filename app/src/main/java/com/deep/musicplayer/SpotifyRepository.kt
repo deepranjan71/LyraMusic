@@ -5,7 +5,6 @@ import android.util.Log
 import com.deep.musicplayer.data.spotify.SpotifyAuthManager
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
-import okhttp3.FormBody
 import okhttp3.Request
 import org.json.JSONObject
 import java.net.URLEncoder
@@ -24,11 +23,19 @@ object SpotifyRepository {
     var lastPlaylistError: String? = null
         private set
 
-    private var cachedHomeSections: List<SpotifyHomeSection> = emptyList()
-    private var homeCacheExpiry: Long = 0L
+    @Volatile private var cachedHomeSections: List<SpotifyHomeSection> = emptyList()
+    @Volatile private var homeCacheExpiry: Long = 0L
 
-    private var guestAccessToken: String? = null
-    private var guestTokenExpiryTime: Long = 0L
+    @Volatile private var guestAccessToken: String? = null
+    @Volatile private var guestTokenExpiryTime: Long = 0L
+
+    fun clearCache() {
+        cachedHomeSections = emptyList()
+        homeCacheExpiry = 0L
+        guestAccessToken = null
+        guestTokenExpiryTime = 0L
+        lastPlaylistError = null
+    }
 
     private suspend fun getAccessToken(): String? = withContext(Dispatchers.IO) {
         val userToken = SpotifyAuthManager.getValidAccessToken()
@@ -59,7 +66,7 @@ object SpotifyRepository {
                 }
             }
         } catch (e: Exception) {
-        Log.w(TAG, "Spotify web guest token failed: ${e.message}")
+            Log.w(TAG, "Spotify web guest token failed: ${e.message}")
         }
 
         null
@@ -321,6 +328,11 @@ object SpotifyRepository {
                     if (stateData != null) {
                         playlistTitle = stateData.optString("name")
                             .ifBlank { stateData.optString("title").ifBlank { "Spotify Playlist" } }
+                        val playlistCover = stateData.optJSONObject("coverArt")
+                            ?.optJSONArray("sources")
+                            ?.optJSONObject(0)
+                            ?.optString("url")
+                            .orEmpty()
                         val trackListJson = stateData.optJSONArray("trackList") ?: stateData.optJSONArray("tracks")
 
                         if (trackListJson != null) {
@@ -328,10 +340,24 @@ object SpotifyRepository {
                                 val obj = trackListJson.optJSONObject(i) ?: continue
                                 val title = obj.optString("title").ifBlank { obj.optString("name") }
                                 val subtitle = obj.optString("subtitle").ifBlank {
-                                    obj.optJSONArray("artists")?.optJSONObject(0)?.optString("name").orEmpty()
+                                    val arr = obj.optJSONArray("artists")
+                                    val list = mutableListOf<String>()
+                                    if (arr != null) {
+                                        for (a in 0 until arr.length()) {
+                                            val n = arr.optJSONObject(a)?.optString("name").orEmpty()
+                                            if (n.isNotBlank()) list.add(n)
+                                        }
+                                    }
+                                    list.joinToString(" & ")
                                 }
-                                val id = obj.optString("id").ifBlank { "embed_${title.hashCode()}" }
-                                val coverUrl = obj.optString("coverUrl")
+                                val id = obj.optString("uri").substringAfterLast(":", "")
+                                    .ifBlank { obj.optString("uid") }
+                                    .ifBlank { obj.optString("id") }
+                                    .ifBlank { "embed_${title.hashCode()}" }
+                                val coverUrl = obj.optString("coverUrl").ifBlank { playlistCover }
+                                val durationMs = obj.optLong("duration", 0L)
+                                    .takeIf { it > 0L }
+                                    ?: obj.optLong("duration_ms", 0L)
 
                                 if (title.isNotBlank() && title != "Spotify") {
                                     tracks.add(
@@ -340,7 +366,7 @@ object SpotifyRepository {
                                             title = title.trim(),
                                             artist = subtitle.trim().ifBlank { "Spotify Artist" },
                                             thumbnailUrl = coverUrl,
-                                            durationMs = obj.optLong("duration_ms", 0L)
+                                            durationMs = durationMs
                                         )
                                     )
                                 }
@@ -408,26 +434,27 @@ object SpotifyRepository {
 
             val token = SpotifyAuthManager.getValidAccessToken() ?: return@withContext emptyList()
 
-            // 1. If we don't have captured Home JSON yet (or forceRefresh is true), harvest open.spotify.com/
-            if (forceRefresh || SpotifyAuthManager.lastCapturedHomeJson.isNullOrBlank()) {
-                SpotifyAuthManager.refreshHomeHash()
-            }
+            // 1. Fast path: Query Pathfinder over HTTP directly (no WebView startup cost)
+            val fastHttp = fetchHomeSectionsInternal(token)
+            var resolved = fastHttp.orEmpty()
 
-            // 2. Parse directly from the live captured WebView Home response if available
-            val captured = SpotifyAuthManager.lastCapturedHomeJson
-            val parsedFromCapture = if (!captured.isNullOrBlank()) {
-                try {
-                    parseHomeRootJson(JSONObject(captured))
-                } catch (e: Exception) {
-                    Log.w(TAG, "Error parsing captured Home JSON: ${e.message}")
+            // 2. Fallback: Only spin up headless WebView if hash rotated (null) or HTTP returned empty
+            if (resolved.isEmpty()) {
+                val refreshed = SpotifyAuthManager.refreshHomeHash()
+                val captured = SpotifyAuthManager.lastCapturedHomeJson
+                val parsedFromCapture = if (!captured.isNullOrBlank()) {
+                    runCatching { parseHomeRootJson(JSONObject(captured)) }.getOrDefault(emptyList())
+                } else {
                     emptyList()
                 }
-            } else {
-                emptyList()
-            }
-
-            val resolved = parsedFromCapture.ifEmpty {
-                fetchHomeSectionsInternal(token).orEmpty()
+                resolved = if (parsedFromCapture.isNotEmpty()) {
+                    parsedFromCapture
+                } else if (refreshed) {
+                    val freshToken = SpotifyAuthManager.getValidAccessToken() ?: token
+                    fetchHomeSectionsInternal(freshToken).orEmpty()
+                } else {
+                    emptyList()
+                }
             }
 
             if (resolved.isNotEmpty()) {
@@ -481,7 +508,7 @@ object SpotifyRepository {
                 ?.trim()
                 .orEmpty()
                 .ifBlank {
-                    if (sectionType == "HomeShortsSectionData") "Jump Back In"
+                    if (sectionType == "HomeShortsSectionData") "Spotify Shortcuts"
                     else "Recommended For You"
                 }
 

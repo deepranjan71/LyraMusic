@@ -2,15 +2,18 @@ package com.deep.musicplayer
 
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
-import com.deep.musicplayer.ui.components.FrostedTopBar
 import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
@@ -18,13 +21,20 @@ import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.ArrowBack
-import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.filled.MoreVert
+import androidx.compose.material.icons.rounded.AutoAwesome
+import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Shuffle
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -33,26 +43,34 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
-import com.deep.musicplayer.ui.applemusic.FoldState
-import com.deep.musicplayer.ui.applemusic.rememberFoldConnection
 import com.deep.musicplayer.data.innertube.GenreChip
+import com.deep.musicplayer.data.innertube.HomeCache
 import com.deep.musicplayer.data.innertube.InnerTubeEngine
 import com.deep.musicplayer.data.innertube.InnerTubeShelf
-import com.deep.musicplayer.data.innertube.PlaylistTile
+import com.deep.musicplayer.ui.applemusic.FoldState
+import com.deep.musicplayer.ui.applemusic.GlassCard
+import com.deep.musicplayer.ui.applemusic.GlassPill
+import com.deep.musicplayer.ui.applemusic.GlassTier
+import com.deep.musicplayer.ui.applemusic.LocalAppGlassAccent
+import com.deep.musicplayer.ui.applemusic.appGlass
+import com.deep.musicplayer.ui.applemusic.bouncyClick
+import com.deep.musicplayer.ui.components.statusBarDissolve
+import com.deep.musicplayer.ui.theme.SquircleShape
+import dev.chrisbanes.haze.HazeState
+import dev.chrisbanes.haze.haze
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.time.Year
 
 data class MoodCategory(
     val id: String,
@@ -61,13 +79,14 @@ data class MoodCategory(
     val browseId: String = "",
     val params: String? = null,
     val stripeColor: Color,
-    val imageUrl: String
+    val imageUrl: String,
+    val sectionName: String = "Explore"
 )
 
 /**
- * ExploreTabScreen - Pure InnerTube Inspired Responsive Mood & Genre Explore Page
- * Fetches dynamic InnerTube Genres and curated YouTube Music Playlists.
- * Displays playlist carousels in smooth horizontal scrolling rows.
+ * ExploreTabScreen - Liquid Glass Moods, Genres & Curated Playlists Explorer
+ * Edge-to-edge 120Hz grid with live sibling-glass top chrome, section filters,
+ * ambient-tinted genre pages, and grouped inset track cards.
  */
 @Composable
 fun ExploreTabScreen(
@@ -76,154 +95,326 @@ fun ExploreTabScreen(
     foldState: FoldState? = null,
     hasActiveTrack: Boolean = false
 ) {
-    val context = LocalContext.current
-    val foldConnection = foldState?.let {
-        rememberFoldConnection(
-            fold = it,
-            hasActiveTrack = hasActiveTrack,
-            thresholdDp = 35f
-        )
-    }
-
+    val currentYear = remember { runCatching { Year.now().value }.getOrDefault(2026) }
     var selectedCategory by remember { mutableStateOf<MoodCategory?>(null) }
     var categories by remember { mutableStateOf<List<MoodCategory>>(emptyList()) }
+    var sectionNames by remember { mutableStateOf<List<String>>(listOf("All")) }
+    var selectedSection by remember { mutableStateOf("All") }
     var isGenresLoading by remember { mutableStateOf(true) }
 
-    val fallbackCategories = remember {
+    val fallbackCategories = remember(currentYear) {
         listOf(
-            MoodCategory("trending", "Trending & Viral", "Bollywood Trending Hits", "FEmusic_explore", null, Color(0xFF007AFF), "https://images.unsplash.com/photo-1511671782779-c97d3d27a1d4?w=600"),
-            MoodCategory("lofi", "Lo-Fi & Study Focus", "Lo-Fi Beats Study Chill", "FEmusic_explore", null, Color(0xFF9D00FF), "https://images.unsplash.com/photo-1518609878373-06d740f60d8b?w=600"),
-            MoodCategory("romance", "Romance & Chill", "Romantic Love Songs 2025", "FEmusic_explore", null, Color(0xFFFA2D48), "https://images.unsplash.com/photo-1516589178581-6cd7833ae3b2?w=600"),
-            MoodCategory("workout", "Gym Workout Hype", "High Energy Workout Hits", "FEmusic_explore", null, Color(0xFFFF9500), "https://images.unsplash.com/photo-1534438327276-14e5300c3a48?w=600"),
-            MoodCategory("punjabi", "Punjabi Pop & Beats", "Punjabi Party Hits", "FEmusic_explore", null, Color(0xFFFF2D55), "https://images.unsplash.com/photo-1470225620780-dba8ba36b745?w=600"),
-            MoodCategory("bollywood", "Bollywood 90s & Retro", "90s 2000s Bollywood Hits", "FEmusic_explore", null, Color(0xFFFFCC00), "https://images.unsplash.com/photo-1514525253161-7a46d19cd819?w=600"),
-            MoodCategory("pop", "Pop Chartbusters", "Top Pop Hits 2025", "FEmusic_explore", null, Color(0xFF5856D6), "https://images.unsplash.com/photo-1511379938547-c1f69419868d?w=600"),
-            MoodCategory("edm", "EDM & Dance Festival", "EDM Festival Bangers", "FEmusic_explore", null, Color(0xFF5AC8FA), "https://images.unsplash.com/photo-1516450360452-9312f5e86fc7?w=600"),
-            MoodCategory("rock", "Rock & Metal Anthems", "Classic Rock Anthems", "FEmusic_explore", null, Color(0xFFFF3B30), "https://images.unsplash.com/photo-1498038432885-c6f3f1b912ee?w=600"),
-            MoodCategory("acoustic", "Rainy Day Acoustic", "Acoustic Unplugged Chill", "FEmusic_explore", null, Color(0xFF34C759), "https://images.unsplash.com/photo-1510915361894-db8b60106cb1?w=600"),
-            MoodCategory("jazz", "Jazz & Coffee Shop", "Smooth Jazz Coffee Shop", "FEmusic_explore", null, Color(0xFFAF52DE), "https://images.unsplash.com/photo-1511192336575-5a79af67a629?w=600"),
-            MoodCategory("gaming", "Gaming & Synthwave", "Gaming Synthwave Cyberpunk", "FEmusic_explore", null, Color(0xFF00E5FF), "https://images.unsplash.com/photo-1550745165-9bc0b252726f?w=600")
+            MoodCategory("trending", "Trending & Viral", "Bollywood Trending Hits $currentYear", "FEmusic_explore", null, Color(0xFF0A84FF), "https://images.unsplash.com/photo-1511671782779-c97d3d27a1d4?w=600", "Moods & moments"),
+            MoodCategory("lofi", "Lo-Fi & Study Focus", "Lo-Fi Beats Study Chill", "FEmusic_explore", null, Color(0xFFBF5AF2), "https://images.unsplash.com/photo-1518609878373-06d740f60d8b?w=600", "Moods & moments"),
+            MoodCategory("romance", "Romance & Chill", "Romantic Love Songs $currentYear", "FEmusic_explore", null, Color(0xFFFA2D48), "https://images.unsplash.com/photo-1516589178581-6cd7833ae3b2?w=600", "Moods & moments"),
+            MoodCategory("workout", "Gym Workout Hype", "High Energy Workout Hits $currentYear", "FEmusic_explore", null, Color(0xFFFF9F0A), "https://images.unsplash.com/photo-1534438327276-14e5300c3a48?w=600", "Moods & moments"),
+            MoodCategory("punjabi", "Punjabi Pop & Beats", "Punjabi Party Hits $currentYear", "FEmusic_explore", null, Color(0xFFFF375F), "https://images.unsplash.com/photo-1470225620780-dba8ba36b745?w=600", "Genres"),
+            MoodCategory("bollywood", "Bollywood 90s & Retro", "90s 2000s Bollywood Hits", "FEmusic_explore", null, Color(0xFFFFD60A), "https://images.unsplash.com/photo-1514525253161-7a46d19cd819?w=600", "Genres"),
+            MoodCategory("pop", "Pop Chartbusters", "Top Pop Hits $currentYear", "FEmusic_explore", null, Color(0xFF5E5CE6), "https://images.unsplash.com/photo-1511379938547-c1f69419868d?w=600", "Genres"),
+            MoodCategory("edm", "EDM & Dance Festival", "EDM Festival Bangers $currentYear", "FEmusic_explore", null, Color(0xFF64D2FF), "https://images.unsplash.com/photo-1516450360452-9312f5e86fc7?w=600", "Genres"),
+            MoodCategory("rock", "Rock & Metal Anthems", "Classic Rock Anthems", "FEmusic_explore", null, Color(0xFFFF453A), "https://images.unsplash.com/photo-1498038432885-c6f3f1b912ee?w=600", "Genres"),
+            MoodCategory("acoustic", "Rainy Day Acoustic", "Acoustic Unplugged Chill", "FEmusic_explore", null, Color(0xFF30D158), "https://images.unsplash.com/photo-1510915361894-db8b60106cb1?w=600", "Moods & moments"),
+            MoodCategory("jazz", "Jazz & Coffee Shop", "Smooth Jazz Coffee Shop", "FEmusic_explore", null, Color(0xFFAF52DE), "https://images.unsplash.com/photo-1511192336575-5a79af67a629?w=600", "Genres"),
+            MoodCategory("gaming", "Gaming & Synthwave", "Gaming Synthwave Cyberpunk", "FEmusic_explore", null, Color(0xFF00E5FF), "https://images.unsplash.com/photo-1550745165-9bc0b252726f?w=600", "Moods & moments")
         )
     }
 
-    // Fetch Dynamic Genres from InnerTube
     LaunchedEffect(Unit) {
         isGenresLoading = true
-        val fetchedChips = withContext(Dispatchers.IO) {
-            YouTubeRepository.getExploreGenres()
-        }
-        if (fetchedChips.isNotEmpty()) {
-            val palette = listOf(
-                Color(0xFF007AFF), Color(0xFF9D00FF), Color(0xFFFA2D48), Color(0xFFFF9500),
-                Color(0xFF34C759), Color(0xFFFFCC00), Color(0xFF5856D6), Color(0xFF5AC8FA),
-                Color(0xFFFF3B30), Color(0xFFAF52DE), Color(0xFF00E5FF), Color(0xFFFF2D55)
-            )
-            val dynamicList = fetchedChips.mapIndexed { idx, chip ->
-                val color = parseHexColor(chip.colorHex) ?: palette[idx % palette.size]
-                MoodCategory(
-                    id = "chip_${chip.browseId}_${idx}",
-                    title = chip.title,
-                    query = chip.title,
-                    browseId = chip.browseId,
-                    params = chip.params,
-                    stripeColor = color,
-                    imageUrl = fallbackCategories.getOrNull(idx % fallbackCategories.size)?.imageUrl ?: "https://images.unsplash.com/photo-1511671782779-c97d3d27a1d4?w=600"
-                )
+        val palette = listOf(
+            Color(0xFF0A84FF), Color(0xFFBF5AF2), Color(0xFFFA2D48), Color(0xFFFF9F0A),
+            Color(0xFF30D158), Color(0xFFFFD60A), Color(0xFF5E5CE6), Color(0xFF64D2FF),
+            Color(0xFFFF453A), Color(0xFFAF52DE), Color(0xFF00E5FF), Color(0xFFFF375F)
+        )
+
+        val sectioned = withContext(Dispatchers.IO) {
+            HomeCache.genreSections.ifEmpty {
+                runCatching { InnerTubeEngine.getMoodsAndGenres() }.getOrDefault(emptyMap())
             }
-            categories = dynamicList
+        }
+
+        if (sectioned.isNotEmpty()) {
+            var runningIdx = 0
+            val dynamicList = mutableListOf<MoodCategory>()
+            val names = mutableListOf("All")
+            sectioned.forEach { (secTitle, chips) ->
+                if (chips.isNotEmpty()) {
+                    names.add(secTitle)
+                    chips.forEach { chip ->
+                        val color = parseHexColor(chip.colorHex) ?: palette[runningIdx % palette.size]
+                        dynamicList.add(
+                            MoodCategory(
+                                id = "chip_${chip.browseId}_${chip.params.orEmpty()}_$runningIdx",
+                                title = chip.title,
+                                query = chip.title,
+                                browseId = chip.browseId,
+                                params = chip.params,
+                                stripeColor = color,
+                                imageUrl = fallbackCategories[runningIdx % fallbackCategories.size].imageUrl,
+                                sectionName = secTitle
+                            )
+                        )
+                        runningIdx++
+                    }
+                }
+            }
+            categories = dynamicList.distinctBy { it.title.lowercase() to it.sectionName }
+            sectionNames = names.distinct()
         } else {
-            categories = fallbackCategories
+            val fetchedChips = withContext(Dispatchers.IO) {
+                runCatching { YouTubeRepository.getExploreGenres() }.getOrDefault(emptyList())
+            }
+            if (fetchedChips.isNotEmpty()) {
+                categories = fetchedChips.mapIndexed { idx, chip ->
+                    MoodCategory(
+                        id = "chip_${chip.browseId}_$idx",
+                        title = chip.title,
+                        query = chip.title,
+                        browseId = chip.browseId,
+                        params = chip.params,
+                        stripeColor = parseHexColor(chip.colorHex) ?: palette[idx % palette.size],
+                        imageUrl = fallbackCategories[idx % fallbackCategories.size].imageUrl,
+                        sectionName = "Genres"
+                    )
+                }
+                sectionNames = listOf("All")
+            } else {
+                categories = fallbackCategories
+                sectionNames = listOf("All", "Moods & moments", "Genres")
+            }
         }
         isGenresLoading = false
+    }
+
+    val visibleCategories = remember(categories, selectedSection) {
+        if (selectedSection == "All") categories
+        else categories.filter { it.sectionName.equals(selectedSection, ignoreCase = true) }
     }
 
     AnimatedContent(
         targetState = selectedCategory,
         transitionSpec = {
-            (scaleIn(initialScale = 0.90f) + fadeIn(animationSpec = tween(300))) togetherWith
-            (scaleOut(targetScale = 0.95f) + fadeOut(animationSpec = tween(250)))
+            (scaleIn(initialScale = 0.94f, animationSpec = tween(260)) + fadeIn(animationSpec = tween(240))) togetherWith
+                (scaleOut(targetScale = 0.97f, animationSpec = tween(200)) + fadeOut(animationSpec = tween(180)))
         },
         label = "explore_transition"
     ) { category ->
         if (category == null) {
-            // Main Genre Grid
-            BoxWithConstraints(modifier = Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)) {
-                val width = this@BoxWithConstraints.maxWidth
-                val columns = when {
-                    width >= 800.dp -> 4
-                    width >= 500.dp -> 3
-                    else -> 2
+            ExploreGridPage(
+                categories = visibleCategories,
+                sectionNames = sectionNames,
+                selectedSection = selectedSection,
+                isLoading = isGenresLoading,
+                onSelectSection = { selectedSection = it },
+                onCategoryClick = { selectedCategory = it },
+                onSurpriseMe = {
+                    val pick = visibleCategories.ifEmpty { categories }.randomOrNull()
+                    if (pick != null) selectedCategory = pick
                 }
-
-                Column(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .padding(horizontal = 20.dp)
-                        .padding(top = 48.dp, bottom = 100.dp)
-                ) {
-                    Text(
-                        text = "Explore",
-                        fontSize = 32.sp,
-                        fontWeight = FontWeight.Bold,
-                        color = MaterialTheme.colorScheme.onBackground
-                    )
-                    Text(
-                        text = "Curated Moods, Genres & YouTube Music Playlists",
-                        fontSize = 14.sp,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.padding(bottom = 20.dp)
-                    )
-
-                    if (isGenresLoading) {
-                        Box(
-                            modifier = Modifier.fillMaxWidth().weight(1f),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                                CircularProgressIndicator(color = MaterialTheme.colorScheme.primary, strokeWidth = 3.dp)
-                                Spacer(modifier = Modifier.height(12.dp))
-                                Text(
-                                    text = "Loading YouTube Music Genres...",
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    fontSize = 14.sp
-                                )
-                            }
-                        }
-                    } else {
-                        LazyVerticalGrid(
-                            columns = GridCells.Fixed(columns),
-                            horizontalArrangement = Arrangement.spacedBy(14.dp),
-                            verticalArrangement = Arrangement.spacedBy(14.dp),
-                            modifier = Modifier
-                                .fillMaxSize()
-                                .then(if (foldConnection != null) Modifier.nestedScroll(foldConnection) else Modifier)
-                        ) {
-                            items(categories, key = { it.id }) { cat ->
-                                BitChordMoodCard(
-                                    category = cat,
-                                    onClick = { selectedCategory = cat }
-                                )
-                            }
-                        }
-                    }
-                }
-            }
+            )
         } else {
-            // Full Page Category Playlists View with Horizontal Scrolling Playlists
             GenrePlaylistsPage(
                 category = category,
                 onBack = { selectedCategory = null },
                 onTrackSelected = onTrackSelected,
-                onAlbumSelected = onAlbumSelected,
-                foldState = foldState,
-                hasActiveTrack = hasActiveTrack
+                onAlbumSelected = onAlbumSelected
             )
         }
     }
 }
 
+@Composable
+private fun ExploreGridPage(
+    categories: List<MoodCategory>,
+    sectionNames: List<String>,
+    selectedSection: String,
+    isLoading: Boolean,
+    onSelectSection: (String) -> Unit,
+    onCategoryClick: (MoodCategory) -> Unit,
+    onSurpriseMe: () -> Unit,
+) {
+    val gridState = rememberLazyGridState()
+    val isScrolled by remember {
+        derivedStateOf {
+            gridState.firstVisibleItemIndex > 0 || gridState.firstVisibleItemScrollOffset > 24
+        }
+    }
+    val exploreHaze = remember { HazeState() }
+    val accent = LocalAppGlassAccent.current
+    val statusTop = WindowInsets.statusBars.asPaddingValues().calculateTopPadding()
+    val hasFilters = sectionNames.size > 1
+    val headerClearance = statusTop + if (hasFilters) 128.dp else 88.dp
+
+    val rootBg = if (SettingsManager.isLiquidGlassPlayer) {
+        Color.Transparent
+    } else if (SettingsManager.isPureAmoledMode) {
+        Color.Black
+    } else {
+        MaterialTheme.colorScheme.background
+    }
+
+    BoxWithConstraints(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(rootBg)
+    ) {
+        val width = this@BoxWithConstraints.maxWidth
+        val columns = when {
+            width >= 800.dp -> 4
+            width >= 500.dp -> 3
+            else -> 2
+        }
+
+        // ---------- 1. SCROLLABLE HAZE SOURCE ----------
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .haze(exploreHaze) // Swap to .hazeSource(exploreHaze) if upgraded to Haze 2.2
+        ) {
+            if (isLoading) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(top = headerClearance, bottom = 140.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    GlassCard(
+                        shape = RoundedCornerShape(24.dp),
+                        contentPadding = PaddingValues(horizontal = 28.dp, vertical = 22.dp)
+                    ) {
+                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                            LyraWaveformLoading(maxHeight = 32.dp)
+                            Spacer(modifier = Modifier.height(14.dp))
+                            Text(
+                                text = "Loading Moods & Genres...",
+                                color = Color.White.copy(alpha = 0.78f),
+                                fontSize = 14.sp,
+                                fontWeight = FontWeight.Medium
+                            )
+                        }
+                    }
+                }
+            } else {
+                LazyVerticalGrid(
+                    state = gridState,
+                    columns = GridCells.Fixed(columns),
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                    contentPadding = PaddingValues(
+                        start = 18.dp,
+                        end = 18.dp,
+                        top = headerClearance,
+                        bottom = 172.dp // Scrolls seamlessly beneath floating glass dock
+                    ),
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .statusBarDissolve(enabled = isScrolled)
+                ) {
+                    items(categories, key = { it.id }) { cat ->
+                        GlassMoodCard(
+                            category = cat,
+                            onClick = { onCategoryClick(cat) }
+                        )
+                    }
+                }
+            }
+        }
+
+        // ---------- 2. FLOATING LIVE-GLASS HEADER (Sibling OUTSIDE .haze(exploreHaze)) ----------
+        Column(
+            modifier = Modifier
+                .align(Alignment.TopCenter)
+                .fillMaxWidth()
+                .statusBarsPadding()
+                .padding(horizontal = 18.dp, vertical = 10.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            AnimatedVisibility(
+                visible = !isScrolled,
+                enter = fadeIn() + expandVertically(),
+                exit = fadeOut() + shrinkVertically()
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "Explore",
+                            fontSize = 32.sp,
+                            fontWeight = FontWeight.ExtraBold,
+                            letterSpacing = (-0.5).sp,
+                            color = Color.White
+                        )
+                        Text(
+                            text = "Moods, genres & curated mixes",
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = Color.White.copy(alpha = 0.58f)
+                        )
+                    }
+
+                    // Surprise Me Glass Pill
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        modifier = Modifier
+                            .appGlass(
+                                shape = CircleShape,
+                                tier = GlassTier.CHROME,
+                                haze = exploreHaze,
+                                sampleBackdrop = true
+                            )
+                            .bouncyClick(onSurpriseMe)
+                            .padding(horizontal = 14.dp, vertical = 9.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Shuffle,
+                            contentDescription = "Surprise me",
+                            tint = accent,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Text(
+                            text = "Surprise",
+                            color = Color.White,
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
+                }
+            }
+
+            if (hasFilters) {
+                LazyRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    contentPadding = PaddingValues(vertical = 2.dp)
+                ) {
+                    items(sectionNames, key = { it }) { section ->
+                        val active = section == selectedSection
+                        GlassPill(
+                            selected = active,
+                            haze = exploreHaze,
+                            sampleBackdrop = true,
+                            onClick = { onSelectSection(section) },
+                            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp)
+                        ) {
+                            Text(
+                                text = section,
+                                color = if (active) Color.White else Color.White.copy(alpha = 0.80f),
+                                fontSize = 13.sp,
+                                fontWeight = if (active) FontWeight.Bold else FontWeight.Medium
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 /**
- * GenrePlaylistsPage - Full Screen Page displaying InnerTube Curated Playlists in Horizontal Rows
+ * GenrePlaylistsPage - Ambient-Tinted Liquid Glass Category Detail Screen
  */
 @Composable
 private fun GenrePlaylistsPage(
@@ -231,8 +422,6 @@ private fun GenrePlaylistsPage(
     onBack: () -> Unit,
     onTrackSelected: (List<Track>, Int) -> Unit,
     onAlbumSelected: (Album) -> Unit = {},
-    foldState: FoldState? = null,
-    hasActiveTrack: Boolean = false
 ) {
     val context = LocalContext.current
     val coroutineScope = rememberCoroutineScope()
@@ -240,132 +429,300 @@ private fun GenrePlaylistsPage(
     var shelves by remember { mutableStateOf<List<InnerTubeShelf>>(emptyList()) }
     var fallbackPlaylists by remember { mutableStateOf<List<Album>>(emptyList()) }
     var isLoading by remember { mutableStateOf(true) }
+    var refreshTrigger by remember { mutableIntStateOf(0) }
     var selectedLoadingPlaylistId by remember { mutableStateOf<String?>(null) }
+    var selectedOptionTrack by remember { mutableStateOf<Track?>(null) }
 
     BackHandler { onBack() }
 
-    LaunchedEffect(category.id) {
+    LaunchedEffect(category.id, refreshTrigger) {
         isLoading = true
-        if (category.browseId.isNotBlank()) {
-            val chip = GenreChip(title = category.title, browseId = category.browseId, params = category.params, colorHex = null)
+        shelves = emptyList()
+        fallbackPlaylists = emptyList()
+        if (category.browseId.isNotBlank() && category.browseId != "FEmusic_explore") {
+            val chip = GenreChip(
+                title = category.title,
+                browseId = category.browseId,
+                params = category.params,
+                colorHex = null
+            )
             val fetchedShelves = withContext(Dispatchers.IO) {
-                YouTubeRepository.getGenreShelves(chip)
+                runCatching { YouTubeRepository.getGenreShelves(chip) }.getOrDefault(emptyList())
             }
             if (fetchedShelves.isNotEmpty()) {
                 shelves = fetchedShelves
             } else {
                 fallbackPlaylists = withContext(Dispatchers.IO) {
-                    YouTubeRepository.searchPlaylists(category.query)
+                    runCatching { YouTubeRepository.searchPlaylists(category.query) }.getOrDefault(emptyList())
                 }
             }
         } else {
             fallbackPlaylists = withContext(Dispatchers.IO) {
-                YouTubeRepository.searchPlaylists(category.query)
+                runCatching { YouTubeRepository.searchPlaylists(category.query) }.getOrDefault(emptyList())
             }
         }
         isLoading = false
     }
 
-    Column(
+    val listState = rememberLazyListState()
+    val isScrolled by remember {
+        derivedStateOf {
+            listState.firstVisibleItemIndex > 0 || listState.firstVisibleItemScrollOffset > 20
+        }
+    }
+    val genreHaze = remember { HazeState() }
+    val statusTop = WindowInsets.statusBars.asPaddingValues().calculateTopPadding()
+    val headerClearance = statusTop + 76.dp
+
+    Box(
         modifier = Modifier
             .fillMaxSize()
-            .background(MaterialTheme.colorScheme.background)
-            .padding(horizontal = 20.dp)
-            .padding(bottom = 100.dp)
+            .background(Color.Black)
     ) {
-        FrostedTopBar(
-            title = category.title,
-            scrolled = true,
-            onBack = onBack,
-            refreshing = isLoading
-        )
-
-        Spacer(modifier = Modifier.height(12.dp))
-
-        if (isLoading) {
+        // ---------- 1. AMBIENT GENRE GLOW + SCROLLABLE HAZE SOURCE ----------
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .haze(genreHaze) // Swap to .hazeSource(genreHaze) if upgraded to Haze 2.2
+        ) {
+            // Top color aura from the selected mood/genre dissolving cleanly into #000000 AMOLED black
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .weight(1f),
-                contentAlignment = Alignment.Center
-            ) {
-                Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                    CircularProgressIndicator(color = category.stripeColor, strokeWidth = 3.dp)
-                    Spacer(modifier = Modifier.height(12.dp))
-                    Text(
-                        text = "Fetching ${category.title} Playlists...",
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        fontSize = 14.sp
-                    )
-                }
-            }
-        } else if (shelves.isEmpty() && fallbackPlaylists.isEmpty()) {
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .weight(1f),
-                contentAlignment = Alignment.Center
-            ) {
-                Text(
-                    text = "No playlists found for ${category.title}",
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    fontSize = 16.sp
-                )
-            }
-        } else if (shelves.isNotEmpty()) {
-            val foldConnection = foldState?.let {
-                rememberFoldConnection(
-                    fold = it,
-                    hasActiveTrack = hasActiveTrack,
-                    thresholdDp = 35f
-                )
-            }
-            LazyColumn(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .then(if (foldConnection != null) Modifier.nestedScroll(foldConnection) else Modifier),
-                verticalArrangement = Arrangement.spacedBy(28.dp)
-            ) {
-                items(shelves, key = { it.title }) { shelf ->
-                    Column(modifier = Modifier.fillMaxWidth()) {
-                        Text(
-                            text = shelf.title,
-                            fontSize = 19.sp,
-                            fontWeight = FontWeight.Bold,
-                            color = MaterialTheme.colorScheme.onSurface,
-                            modifier = Modifier.padding(bottom = 12.dp)
+                    .height(340.dp)
+                    .background(
+                        Brush.verticalGradient(
+                            0.00f to category.stripeColor.copy(alpha = 0.36f),
+                            0.55f to category.stripeColor.copy(alpha = 0.12f),
+                            1.00f to Color.Transparent
                         )
+                    )
+            )
 
-                        if (shelf.playlists.isNotEmpty()) {
-                            LazyRow(
-                                contentPadding = PaddingValues(horizontal = 2.dp),
-                                horizontalArrangement = Arrangement.spacedBy(14.dp),
-                                modifier = Modifier.fillMaxWidth()
+            when {
+                isLoading -> {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .padding(top = headerClearance, bottom = 140.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        GlassCard(
+                            shape = RoundedCornerShape(24.dp),
+                            contentPadding = PaddingValues(horizontal = 28.dp, vertical = 22.dp)
+                        ) {
+                            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                CircularProgressIndicator(
+                                    color = category.stripeColor,
+                                    strokeWidth = 3.dp,
+                                    modifier = Modifier.size(30.dp)
+                                )
+                                Spacer(modifier = Modifier.height(14.dp))
+                                Text(
+                                    text = "Fetching ${category.title}...",
+                                    color = Color.White.copy(alpha = 0.80f),
+                                    fontSize = 14.sp,
+                                    fontWeight = FontWeight.Medium
+                                )
+                            }
+                        }
+                    }
+                }
+
+                shelves.isEmpty() && fallbackPlaylists.isEmpty() -> {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .padding(top = headerClearance, bottom = 140.dp, start = 24.dp, end = 24.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        GlassCard(
+                            shape = RoundedCornerShape(24.dp),
+                            contentPadding = PaddingValues(horizontal = 24.dp, vertical = 20.dp)
+                        ) {
+                            Text(
+                                text = "No playlists found for ${category.title}",
+                                color = Color.White.copy(alpha = 0.78f),
+                                fontSize = 15.sp,
+                                fontWeight = FontWeight.Medium
+                            )
+                        }
+                    }
+                }
+
+                shelves.isNotEmpty() -> {
+                    LazyColumn(
+                        state = listState,
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .statusBarDissolve(enabled = isScrolled),
+                        contentPadding = PaddingValues(top = headerClearance, bottom = 172.dp),
+                        verticalArrangement = Arrangement.spacedBy(26.dp)
+                    ) {
+                        items(shelves, key = { it.title }) { shelf ->
+                            Column(modifier = Modifier.fillMaxWidth()) {
+                                Text(
+                                    text = shelf.title,
+                                    fontSize = 20.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = Color.White,
+                                    modifier = Modifier.padding(horizontal = 20.dp, vertical = 4.dp)
+                                )
+                                Spacer(modifier = Modifier.height(8.dp))
+
+                                if (shelf.playlists.isNotEmpty()) {
+                                    LazyRow(
+                                        contentPadding = PaddingValues(horizontal = 20.dp),
+                                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                        modifier = Modifier.fillMaxWidth()
+                                    ) {
+                                        items(shelf.playlists, key = { it.browseId }) { tile ->
+                                            val isPlaylistLoading = selectedLoadingPlaylistId == tile.browseId
+                                            GlassExplorePlaylistCard(
+                                                title = tile.title,
+                                                subtitle = tile.subtitle.ifBlank { "YouTube Music" },
+                                                imageUrl = tile.thumbnailUrl,
+                                                isLoading = isPlaylistLoading,
+                                                onClick = {
+                                                    if (selectedLoadingPlaylistId != null) return@GlassExplorePlaylistCard
+                                                    selectedLoadingPlaylistId = tile.browseId
+                                                    coroutineScope.launch {
+                                                        try {
+                                                            val tracks = withContext(Dispatchers.IO) {
+                                                                InnerTubeEngine.getPlaylistTracks(tile.browseId)
+                                                            }
+                                                            selectedLoadingPlaylistId = null
+                                                            if (tracks.isNotEmpty()) {
+                                                                onAlbumSelected(
+                                                                    Album(
+                                                                        id = tile.browseId,
+                                                                        title = tile.title,
+                                                                        artist = tile.subtitle.ifBlank { "YouTube Music" },
+                                                                        coverUrl = tile.thumbnailUrl,
+                                                                        year = "${tracks.size} songs",
+                                                                        tracks = tracks
+                                                                    )
+                                                                )
+                                                            } else {
+                                                                Toast.makeText(context, "Failed to load tracks", Toast.LENGTH_SHORT).show()
+                                                            }
+                                                        } catch (_: Exception) {
+                                                            selectedLoadingPlaylistId = null
+                                                            Toast.makeText(context, "Error loading playlist", Toast.LENGTH_SHORT).show()
+                                                        }
+                                                    }
+                                                }
+                                            )
+                                        }
+                                    }
+                                } else if (shelf.tracks.isNotEmpty()) {
+                                    GlassCard(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(horizontal = 20.dp),
+                                        shape = RoundedCornerShape(22.dp),
+                                        contentPadding = PaddingValues(vertical = 4.dp)
+                                    ) {
+                                        shelf.tracks.take(8).forEachIndexed { idx, trk ->
+                                            if (idx > 0) {
+                                                HorizontalDivider(
+                                                    modifier = Modifier.padding(start = 74.dp, end = 14.dp),
+                                                    thickness = 0.5.dp,
+                                                    color = Color.White.copy(alpha = 0.08f)
+                                                )
+                                            }
+                                            Row(
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .clickable { onTrackSelected(shelf.tracks, idx) }
+                                                    .padding(start = 12.dp, end = 4.dp, top = 9.dp, bottom = 9.dp),
+                                                verticalAlignment = Alignment.CenterVertically
+                                            ) {
+                                                AsyncImage(
+                                                    model = trk.thumbnailUrl,
+                                                    contentDescription = trk.title,
+                                                    modifier = Modifier
+                                                        .size(48.dp)
+                                                        .clip(RoundedCornerShape(10.dp))
+                                                        .border(0.5.dp, Color.White.copy(alpha = 0.16f), RoundedCornerShape(10.dp))
+                                                        .background(Color.White.copy(alpha = 0.08f)),
+                                                    contentScale = ContentScale.Crop
+                                                )
+                                                Spacer(modifier = Modifier.width(12.dp))
+                                                Column(modifier = Modifier.weight(1f)) {
+                                                    Text(
+                                                        text = trk.title,
+                                                        color = Color.White,
+                                                        fontWeight = FontWeight.SemiBold,
+                                                        fontSize = 15.sp,
+                                                        maxLines = 1,
+                                                        overflow = TextOverflow.Ellipsis
+                                                    )
+                                                    Spacer(modifier = Modifier.height(2.dp))
+                                                    Text(
+                                                        text = trk.artist,
+                                                        color = Color.White.copy(alpha = 0.62f),
+                                                        fontSize = 12.sp,
+                                                        maxLines = 1,
+                                                        overflow = TextOverflow.Ellipsis
+                                                    )
+                                                }
+                                                IconButton(onClick = { selectedOptionTrack = trk }) {
+                                                    Icon(
+                                                        imageVector = Icons.Default.MoreVert,
+                                                        contentDescription = "Options",
+                                                        tint = Color.White.copy(alpha = 0.60f),
+                                                        modifier = Modifier.size(20.dp)
+                                                    )
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                else -> {
+                    // Fallback search results rendered as a crisp 2-column Glass Grid
+                    LazyColumn(
+                        state = listState,
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .statusBarDissolve(enabled = isScrolled),
+                        contentPadding = PaddingValues(
+                            start = 18.dp,
+                            end = 18.dp,
+                            top = headerClearance,
+                            bottom = 172.dp
+                        ),
+                        verticalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        items(fallbackPlaylists.chunked(2), key = { row -> row.joinToString("_") { it.id } }) { pair ->
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(12.dp)
                             ) {
-                                items(shelf.playlists, key = { it.browseId }) { tile ->
-                                    val isPlaylistLoading = selectedLoadingPlaylistId == tile.browseId
-
-                                    TileHorizontalCard(
-                                        tile = tile,
+                                pair.forEach { pl ->
+                                    val isPlaylistLoading = selectedLoadingPlaylistId == pl.id
+                                    GlassExplorePlaylistCard(
+                                        title = pl.title,
+                                        subtitle = pl.artist,
+                                        imageUrl = pl.coverUrl,
                                         isLoading = isPlaylistLoading,
+                                        modifier = Modifier.weight(1f),
                                         onClick = {
-                                            selectedLoadingPlaylistId = tile.browseId
+                                            if (selectedLoadingPlaylistId != null) return@GlassExplorePlaylistCard
+                                            selectedLoadingPlaylistId = pl.id
                                             coroutineScope.launch {
                                                 try {
-                                                    val tracks = withContext(Dispatchers.IO) {
-                                                        InnerTubeEngine.getPlaylistTracks(tile.browseId)
+                                                    val details = withContext(Dispatchers.IO) {
+                                                        YouTubeRepository.getPlaylistDetails(pl.id.removePrefix("yt_pl_"))
                                                     }
                                                     selectedLoadingPlaylistId = null
-                                                    if (tracks.isNotEmpty()) {
-                                                        val albumObj = Album(
-                                                            id = tile.browseId,
-                                                            title = tile.title,
-                                                            artist = tile.subtitle.ifBlank { "YouTube Music" },
-                                                            coverUrl = tile.thumbnailUrl,
-                                                            year = "${tracks.size} songs",
-                                                            tracks = tracks
-                                                        )
-                                                        onAlbumSelected(albumObj)
+                                                    if (details != null && details.tracks.isNotEmpty()) {
+                                                        onAlbumSelected(details)
                                                     } else {
                                                         Toast.makeText(context, "Failed to load tracks", Toast.LENGTH_SHORT).show()
                                                     }
@@ -377,100 +734,146 @@ private fun GenrePlaylistsPage(
                                         }
                                     )
                                 }
-                            }
-                        } else if (shelf.tracks.isNotEmpty()) {
-                            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                                shelf.tracks.take(5).forEachIndexed { idx, trk ->
-                                    Row(
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .clip(RoundedCornerShape(12.dp))
-                                            .clickable { onTrackSelected(shelf.tracks, idx) }
-                                            .padding(8.dp),
-                                        verticalAlignment = Alignment.CenterVertically
-                                    ) {
-                                        AsyncImage(
-                                            model = trk.thumbnailUrl,
-                                            contentDescription = trk.title,
-                                            modifier = Modifier.size(44.dp).clip(RoundedCornerShape(8.dp)),
-                                            contentScale = ContentScale.Crop
-                                        )
-                                        Spacer(modifier = Modifier.width(12.dp))
-                                        Column(modifier = Modifier.weight(1f)) {
-                                            Text(trk.title, color = MaterialTheme.colorScheme.onSurface, fontWeight = FontWeight.Bold, fontSize = 14.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                            Text(trk.artist, color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                        }
-                                    }
-                                }
+                                if (pair.size == 1) Spacer(modifier = Modifier.weight(1f))
                             }
                         }
                     }
                 }
             }
-        } else {
-            LazyRow(
-                contentPadding = PaddingValues(horizontal = 2.dp),
-                horizontalArrangement = Arrangement.spacedBy(14.dp),
-                modifier = Modifier.fillMaxWidth()
+        }
+
+        // ---------- 2. FLOATING LIVE-GLASS DETAIL TOP BAR (Sibling OUTSIDE .haze(genreHaze)) ----------
+        Row(
+            modifier = Modifier
+                .align(Alignment.TopCenter)
+                .fillMaxWidth()
+                .statusBarsPadding()
+                .padding(horizontal = 16.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(42.dp)
+                    .appGlass(
+                        shape = CircleShape,
+                        tier = GlassTier.CHROME,
+                        haze = genreHaze,
+                        sampleBackdrop = true
+                    )
+                    .bouncyClick(onBack),
+                contentAlignment = Alignment.Center
             ) {
-                items(fallbackPlaylists, key = { it.id }) { pl ->
-                    val isPlaylistLoading = selectedLoadingPlaylistId == pl.id
+                Icon(
+                    imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
+                    contentDescription = "Back",
+                    tint = Color.White,
+                    modifier = Modifier.size(20.dp)
+                )
+            }
 
-                    PlaylistHorizontalCard(
-                        playlist = pl,
-                        isLoading = isPlaylistLoading,
-                        onClick = {
-                            selectedLoadingPlaylistId = pl.id
-                            coroutineScope.launch {
-                                try {
-                                    val details = withContext(Dispatchers.IO) {
-                                        YouTubeRepository.getPlaylistDetails(pl.id.removePrefix("yt_pl_"))
-                                    }
-                                    selectedLoadingPlaylistId = null
-                                    if (details != null && details.tracks.isNotEmpty()) {
-                                        onAlbumSelected(details)
-                                    } else {
-                                        Toast.makeText(context, "Failed to load tracks", Toast.LENGTH_SHORT).show()
-                                    }
-                                } catch (_: Exception) {
-                                    selectedLoadingPlaylistId = null
-                                    Toast.makeText(context, "Error loading playlist", Toast.LENGTH_SHORT).show()
-                                }
-                            }
-                        }
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier
+                    .weight(1f)
+                    .height(42.dp)
+                    .appGlass(
+                        shape = CircleShape,
+                        tier = GlassTier.CHROME,
+                        haze = genreHaze,
+                        sampleBackdrop = true
+                    )
+                    .padding(horizontal = 16.dp)
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(8.dp)
+                        .clip(CircleShape)
+                        .background(category.stripeColor)
+                )
+                Spacer(modifier = Modifier.width(10.dp))
+                Text(
+                    text = category.title,
+                    color = Color.White,
+                    fontSize = 16.sp,
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+
+            Box(
+                modifier = Modifier
+                    .size(42.dp)
+                    .appGlass(
+                        shape = CircleShape,
+                        tier = GlassTier.CHROME,
+                        haze = genreHaze,
+                        sampleBackdrop = true
+                    )
+                    .bouncyClick { refreshTrigger++ },
+                contentAlignment = Alignment.Center
+            ) {
+                if (isLoading) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(18.dp),
+                        color = Color.White,
+                        strokeWidth = 2.dp
+                    )
+                } else {
+                    Icon(
+                        imageVector = Icons.Rounded.Refresh,
+                        contentDescription = "Refresh",
+                        tint = Color.White,
+                        modifier = Modifier.size(19.dp)
                     )
                 }
             }
         }
     }
+
+    if (selectedOptionTrack != null) {
+        TrackOptionBottomSheet(
+            track = selectedOptionTrack,
+            onDismiss = { selectedOptionTrack = null }
+        )
+    }
 }
 
 /**
- * Tile Horizontal Card for InnerTube Playlist Tiles
+ * Unified Liquid Glass Playlist Card (replaces duplicate TileHorizontalCard & PlaylistHorizontalCard)
  */
 @Composable
-private fun TileHorizontalCard(
-    tile: PlaylistTile,
+private fun GlassExplorePlaylistCard(
+    title: String,
+    subtitle: String,
+    imageUrl: String,
     isLoading: Boolean,
-    onClick: () -> Unit
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
 ) {
     Column(
-        modifier = Modifier
-            .width(150.dp)
-            .clip(RoundedCornerShape(16.dp))
-            .clickable(onClick = onClick)
-            .padding(4.dp)
+        modifier = modifier
+            .width(154.dp)
+            .appGlass(
+                shape = RoundedCornerShape(20.dp),
+                tier = GlassTier.SUBTLE,
+                sampleBackdrop = false
+            )
+            .bouncyClick(onClick)
+            .padding(8.dp)
     ) {
         Box(
             modifier = Modifier
-                .width(142.dp)
-                .height(142.dp)
-                .clip(RoundedCornerShape(14.dp))
+                .fillMaxWidth()
+                .aspectRatio(1f)
+                .clip(SquircleShape(14.dp))
+                .border(0.5.dp, Color.White.copy(alpha = 0.16f), SquircleShape(14.dp))
                 .background(Color.White.copy(alpha = 0.08f))
         ) {
             AsyncImage(
-                model = tile.thumbnailUrl,
-                contentDescription = tile.title,
+                model = imageUrl,
+                contentDescription = title,
                 contentScale = ContentScale.Crop,
                 modifier = Modifier.fillMaxSize()
             )
@@ -479,26 +882,33 @@ private fun TileHorizontalCard(
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
-                        .background(Color.Black.copy(alpha = 0.55f)),
+                        .background(Color.Black.copy(alpha = 0.58f)),
                     contentAlignment = Alignment.Center
                 ) {
-                    CircularProgressIndicator(color = Color.White, strokeWidth = 2.5.dp, modifier = Modifier.size(28.dp))
+                    CircularProgressIndicator(
+                        color = Color.White,
+                        strokeWidth = 2.5.dp,
+                        modifier = Modifier.size(28.dp)
+                    )
                 }
             } else {
                 Box(
                     modifier = Modifier
                         .align(Alignment.BottomEnd)
                         .padding(8.dp)
-                        .size(32.dp)
-                        .clip(CircleShape)
-                        .background(Color.Black.copy(alpha = 0.65f)),
+                        .size(34.dp)
+                        .appGlass(
+                            shape = CircleShape,
+                            tier = GlassTier.CHROME,
+                            sampleBackdrop = false
+                        ),
                     contentAlignment = Alignment.Center
                 ) {
                     Icon(
-                        imageVector = Icons.Default.PlayArrow,
-                        contentDescription = "Play",
+                        imageVector = Icons.Rounded.PlayArrow,
+                        contentDescription = "Open",
                         tint = Color.White,
-                        modifier = Modifier.size(18.dp)
+                        modifier = Modifier.size(19.dp)
                     )
                 }
             }
@@ -507,17 +917,16 @@ private fun TileHorizontalCard(
         Spacer(modifier = Modifier.height(8.dp))
 
         Text(
-            text = tile.title,
-            color = MaterialTheme.colorScheme.onSurface,
+            text = title,
+            color = Color.White,
             fontSize = 14.sp,
             fontWeight = FontWeight.Bold,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis
         )
-
         Text(
-            text = tile.subtitle.ifBlank { "YouTube Music" },
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            text = subtitle.ifBlank { "YouTube Music" },
+            color = Color.White.copy(alpha = 0.60f),
             fontSize = 12.sp,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis
@@ -526,144 +935,88 @@ private fun TileHorizontalCard(
 }
 
 /**
- * Playlist Horizontal Card for Fallback Search Playlists
+ * Modern Translucent Liquid Glass Mood / Genre Card
  */
 @Composable
-private fun PlaylistHorizontalCard(
-    playlist: Album,
-    isLoading: Boolean,
-    onClick: () -> Unit
-) {
-    Column(
-        modifier = Modifier
-            .width(150.dp)
-            .clip(RoundedCornerShape(16.dp))
-            .clickable(onClick = onClick)
-            .padding(4.dp)
-    ) {
-        Box(
-            modifier = Modifier
-                .width(142.dp)
-                .height(142.dp)
-                .clip(RoundedCornerShape(14.dp))
-                .background(Color.White.copy(alpha = 0.08f))
-        ) {
-            AsyncImage(
-                model = playlist.coverUrl,
-                contentDescription = playlist.title,
-                contentScale = ContentScale.Crop,
-                modifier = Modifier.fillMaxSize()
-            )
-
-            if (isLoading) {
-                Box(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .background(Color.Black.copy(alpha = 0.55f)),
-                    contentAlignment = Alignment.Center
-                ) {
-                    CircularProgressIndicator(color = Color.White, strokeWidth = 2.5.dp, modifier = Modifier.size(28.dp))
-                }
-            } else {
-                Box(
-                    modifier = Modifier
-                        .align(Alignment.BottomEnd)
-                        .padding(8.dp)
-                        .size(32.dp)
-                        .clip(CircleShape)
-                        .background(Color.Black.copy(alpha = 0.65f)),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Icon(
-                        imageVector = Icons.Default.PlayArrow,
-                        contentDescription = "Play",
-                        tint = Color.White,
-                        modifier = Modifier.size(18.dp)
-                    )
-                }
-            }
-        }
-
-        Spacer(modifier = Modifier.height(8.dp))
-
-        Text(
-            text = playlist.title,
-            color = MaterialTheme.colorScheme.onSurface,
-            fontSize = 14.sp,
-            fontWeight = FontWeight.Bold,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis
-        )
-
-        Text(
-            text = playlist.artist,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-            fontSize = 12.sp,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis
-        )
-    }
-}
-
-/**
- * BitChord Mood/Genre Card Component
- */
-@Composable
-private fun BitChordMoodCard(
+private fun GlassMoodCard(
     category: MoodCategory,
     onClick: () -> Unit
 ) {
+    val shape = RoundedCornerShape(22.dp)
     Box(
         modifier = Modifier
             .fillMaxWidth()
-            .height(105.dp)
-            .shadow(6.dp, RoundedCornerShape(18.dp))
-            .clip(RoundedCornerShape(18.dp))
-            .background(category.stripeColor)
-            .clickable(onClick = onClick)
+            .height(106.dp)
+            .appGlass(
+                shape = shape,
+                tier = GlassTier.SUBTLE,
+                sampleBackdrop = false
+            )
+            .bouncyClick(onClick)
     ) {
-        // Right Image Area (72% width)
-        Box(
+        // Subtle right-side artwork bleed
+        AsyncImage(
+            model = category.imageUrl,
+            contentDescription = category.title,
+            contentScale = ContentScale.Crop,
             modifier = Modifier
                 .align(Alignment.CenterEnd)
                 .fillMaxHeight()
-                .fillMaxWidth(0.72f)
-                .background(Color.Black.copy(alpha = 0.2f))
-        ) {
-            AsyncImage(
-                model = category.imageUrl,
-                contentDescription = category.title,
-                contentScale = ContentScale.Crop,
-                modifier = Modifier.fillMaxSize()
-            )
-        }
+                .fillMaxWidth(0.68f)
+                .clip(shape)
+        )
 
-        // Top-Down Gradient Overlay for Text Readability
+        // Luminous tinted glass gradient wash
         Box(
             modifier = Modifier
                 .fillMaxSize()
+                .clip(shape)
                 .background(
                     Brush.horizontalGradient(
-                        0.0f to category.stripeColor,
-                        0.32f to category.stripeColor.copy(alpha = 0.85f),
-                        0.70f to Color.Transparent
+                        0.00f to category.stripeColor.copy(alpha = 0.78f),
+                        0.44f to category.stripeColor.copy(alpha = 0.48f),
+                        0.82f to Color.Black.copy(alpha = 0.34f),
+                        1.00f to Color.Black.copy(alpha = 0.55f)
                     )
                 )
         )
 
-        // Title Text
-        Text(
-            text = category.title,
-            color = Color.White,
-            fontSize = 15.sp,
-            fontWeight = FontWeight.Bold,
-            maxLines = 2,
-            overflow = TextOverflow.Ellipsis,
+        // Crisp glowing accent bar on left + category title
+        Column(
             modifier = Modifier
-                .align(Alignment.TopStart)
-                .padding(12.dp)
-                .width(150.dp)
-        )
+                .fillMaxSize()
+                .padding(horizontal = 14.dp, vertical = 12.dp),
+            verticalArrangement = Arrangement.SpaceBetween
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(5.dp)
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(7.dp)
+                        .clip(CircleShape)
+                        .background(Color.White.copy(alpha = 0.90f))
+                )
+                Icon(
+                    imageVector = Icons.Rounded.AutoAwesome,
+                    contentDescription = null,
+                    tint = Color.White.copy(alpha = 0.68f),
+                    modifier = Modifier.size(12.dp)
+                )
+            }
+
+            Text(
+                text = category.title,
+                color = Color.White,
+                fontSize = 15.sp,
+                fontWeight = FontWeight.Bold,
+                lineHeight = 19.sp,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.fillMaxWidth(0.84f)
+            )
+        }
     }
 }
 

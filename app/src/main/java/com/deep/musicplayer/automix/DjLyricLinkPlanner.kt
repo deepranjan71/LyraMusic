@@ -36,7 +36,7 @@ object DjLyricLinkPlanner {
     private const val OUTGOING_WINDOW_MS = 30_000L   // last 30 s of song A are pivot candidates
     private const val MIN_INCOMING_START_MS = 8_000L  // don't pivot into the first 8 s of B
     private const val BEAT_SNAP_MS = 250L
-    private const val MIN_LINK_SCORE = 1.0            // below this, no link
+    private const val MIN_LINK_SCORE = 0.55           // below this, no link (1.0 dropped nearly all links)
     private const val MIN_FINAL_SCORE = 1.6           // strong enough to use as a DJ pivot
 
     private const val MAX_PHRASE_LEN = 3              // match up to 3-word phrases
@@ -267,7 +267,7 @@ object DjLyricLinkPlanner {
         val outLastWordMs = outgoing.maxOfOrNull { it.endMs } ?: 0L
         val inLastWordMs = incoming.maxOfOrNull { it.endMs } ?: 0L
         val outEnd = outLastWordMs + 2_000L
-        val inDurationMs = maxOf((outAnalysis.duration * 1000.0).toLong(), inLastWordMs + 5_000L)
+        val inDurationMs = maxOf((inAnalysis.duration * 1000.0).toLong(), inLastWordMs + 5_000L)
 
         // Candidate pivots in A: usable words in the last stretch.
         val outCandidates = outgoing.filter {
@@ -287,42 +287,36 @@ object DjLyricLinkPlanner {
             0.5
         }
 
-        // Normalised word sets for fast lookup in B.
-        val inNormalisedWords = incoming.map { normalize(it.text) }.distinct()
+        // Pre-normalize eligible incoming words once before comparing against outgoing pivots.
+        val inCandidates = incoming.mapNotNull { word ->
+            if (word.startMs < MIN_INCOMING_START_MS) return@mapNotNull null
+            val normText = normalize(word.text)
+            if (normText.length < MIN_WORD_LEN) null else word to normText
+        }
 
         val links = mutableListOf<DjLyricLink>()
 
         for (o in outCandidates) {
             val oNorm = normalize(o.text)
 
-            // --- Exact word matches in B ---
-            for (i in incoming) {
-                val iNorm = normalize(i.text)
-                if (iNorm != oNorm) continue
-                if (i.startMs < MIN_INCOMING_START_MS) continue
-
-                val link = buildLink(
-                    oNorm, o, i, outCandidates, incoming,
-                    outDownbeatsMs, inDownbeatsMs, outEnd, inDurationMs,
-                    outAnalysis, inAnalysis, compat, exact = true, similarity = 1.0
-                )
-                if (link.totalScore >= MIN_LINK_SCORE) links += link
-            }
-
-            // --- Phonetic / rhyme matches (no exact match needed) ---
-            val sim = bestPhoneticMatch(oNorm, inNormalisedWords)
-            if (sim >= RHYME_SIMILARITY_THRESHOLD && sim < 1.0) {
-                for (i in incoming) {
-                    val iNorm = normalize(i.text)
-                    if (phoneticSimilarity(oNorm, iNorm) < RHYME_SIMILARITY_THRESHOLD) continue
-                    if (i.startMs < MIN_INCOMING_START_MS) continue
-
+            for ((i, iNorm) in inCandidates) {
+                if (iNorm == oNorm) {
                     val link = buildLink(
                         oNorm, o, i, outCandidates, incoming,
                         outDownbeatsMs, inDownbeatsMs, outEnd, inDurationMs,
-                        outAnalysis, inAnalysis, compat, exact = false, similarity = sim
+                        outAnalysis, inAnalysis, compat, exact = true, similarity = 1.0
                     )
                     if (link.totalScore >= MIN_LINK_SCORE) links += link
+                } else {
+                    val pairSim = phoneticSimilarity(oNorm, iNorm)
+                    if (pairSim >= RHYME_SIMILARITY_THRESHOLD) {
+                        val link = buildLink(
+                            oNorm, o, i, outCandidates, incoming,
+                            outDownbeatsMs, inDownbeatsMs, outEnd, inDurationMs,
+                            outAnalysis, inAnalysis, compat, exact = false, similarity = pairSim
+                        )
+                        if (link.totalScore >= MIN_LINK_SCORE) links += link
+                    }
                 }
             }
         }
@@ -369,7 +363,8 @@ object DjLyricLinkPlanner {
         lyricScore += 0.2 * positionFactor
         if (inDurationMs - i.startMs < 20_000) lyricScore -= 0.4  // B entry too close to end
 
-        lyricScore = lyricScore.coerceIn(0.0, 1.0)
+        // Max raw sum is 1.55 (0.4 + 0.4 + 0.15 + 0.1 + 0.15 + 0.15 + 0.2); normalize to keep scores discriminative.
+        lyricScore = (lyricScore / 1.55).coerceIn(0.0, 1.0)
 
         // --- DJ word bonus ---
         val djWordBonus = if (isDjPivot(oNorm)) 0.25 else 0.0

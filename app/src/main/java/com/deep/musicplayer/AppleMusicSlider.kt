@@ -14,8 +14,8 @@ import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
-import androidx.compose.foundation.gestures.detectDragGestures
-import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.offset
@@ -28,6 +28,7 @@ import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -40,6 +41,7 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontWeight
@@ -73,18 +75,23 @@ fun AppleMusicSlider(
     var isPressed by remember { mutableStateOf(false) }
     var dragFraction by remember { mutableStateOf<Float?>(null) }
     var containerWidthPx by remember { mutableFloatStateOf(1f) }
+    var tooltipWidthPx by remember { mutableFloatStateOf(with(density) { 56.dp.toPx() }) }
     var lastHapticTime by remember { mutableLongStateOf(0L) }
 
-    val waveTransition = rememberInfiniteTransition(label = "waveTransition")
-    val wavePhase by waveTransition.animateFloat(
-        initialValue = 0f,
-        targetValue = (2 * Math.PI).toFloat(),
-        animationSpec = infiniteRepeatable(
-            animation = tween(1200, easing = LinearEasing),
-            repeatMode = RepeatMode.Restart
-        ),
-        label = "wavePhase"
-    )
+    val wavePhaseState = if (isWavy && isPlaying) {
+        val waveTransition = rememberInfiniteTransition(label = "waveTransition")
+        waveTransition.animateFloat(
+            initialValue = 0f,
+            targetValue = (2 * Math.PI).toFloat(),
+            animationSpec = infiniteRepeatable(
+                animation = tween(1200, easing = LinearEasing),
+                repeatMode = RepeatMode.Restart
+            ),
+            label = "wavePhase"
+        )
+    } else {
+        null
+    }
 
     val touched = isDragging || isPressed
     val trackHeightDp = animateFloatAsState(
@@ -99,6 +106,9 @@ fun AppleMusicSlider(
     )
 
     val safeTotal = totalValue.coerceAtLeast(1f)
+    val latestSafeTotal by rememberUpdatedState(safeTotal)
+    val latestOnSeek by rememberUpdatedState(onSeek)
+    val latestHaptic by rememberUpdatedState(haptic)
     val progressFraction = (dragFraction ?: (currentValue / safeTotal)).coerceIn(0f, 1f)
 
     val currentMs = (progressFraction * safeTotal).toLong()
@@ -114,57 +124,54 @@ fun AppleMusicSlider(
     Box(
         modifier = modifier
             .fillMaxWidth()
-            .pointerInput(safeTotal) {
-                detectTapGestures(
-                    onPress = { offset ->
-                        containerWidthPx = size.width.toFloat().coerceAtLeast(1f)
-                        isPressed = true
-                        dragFraction = (offset.x / containerWidthPx).coerceIn(0f, 1f)
-                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                        val released = tryAwaitRelease()
-                        isPressed = false
-                        if (released && !isDragging) {
-                            dragFraction?.let { onSeek(it * safeTotal) }
-                            dragFraction = null
+            .pointerInput(Unit) {
+                awaitEachGesture {
+                    val down = awaitFirstDown(requireUnconsumed = false)
+                    down.consume()
+                    val width = size.width.toFloat().coerceAtLeast(1f)
+                    containerWidthPx = width
+                    isPressed = true
+                    isDragging = false
+                    var currentFraction = (down.position.x / width).coerceIn(0f, 1f)
+                    dragFraction = currentFraction
+                    latestHaptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+
+                    val pointerId = down.id
+                    var cancelled = false
+                    while (true) {
+                        val event = awaitPointerEvent()
+                        val change = event.changes.firstOrNull { it.id == pointerId }
+                        if (change == null) {
+                            cancelled = true
+                            break
                         }
-                    },
-                    onTap = { offset ->
-                        val width = size.width.toFloat().coerceAtLeast(1f)
-                        onSeek((offset.x / width).coerceIn(0f, 1f) * safeTotal)
-                    }
-                )
-            }
-            .pointerInput(safeTotal) {
-                detectDragGestures(
-                    onDragStart = { offset ->
-                        containerWidthPx = size.width.toFloat().coerceAtLeast(1f)
-                        isDragging = true
-                        dragFraction = (offset.x / containerWidthPx).coerceIn(0f, 1f)
-                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                    },
-                    onDrag = { change, _ ->
-                        change.consume()
-                        val newFraction = (change.position.x / containerWidthPx).coerceIn(0f, 1f)
-                        if (dragFraction != newFraction) {
-                            dragFraction = newFraction
-                            onSeek(newFraction * safeTotal)
+                        if (!change.pressed) {
+                            change.consume()
+                            break
+                        }
+                        if (change.position != down.position) {
+                            isDragging = true
+                        }
+                        val nextFraction = (change.position.x / width).coerceIn(0f, 1f)
+                        if (nextFraction != currentFraction) {
+                            currentFraction = nextFraction
+                            dragFraction = nextFraction
                             val now = System.currentTimeMillis()
                             if (now - lastHapticTime > 40L) {
                                 lastHapticTime = now
-                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                latestHaptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                             }
                         }
-                    },
-                    onDragEnd = {
-                        dragFraction?.let { onSeek(it * safeTotal) }
-                        dragFraction = null
-                        isDragging = false
-                    },
-                    onDragCancel = {
-                        dragFraction = null
-                        isDragging = false
+                        change.consume()
                     }
-                )
+
+                    if (!cancelled) {
+                        latestOnSeek(currentFraction * latestSafeTotal)
+                    }
+                    dragFraction = null
+                    isPressed = false
+                    isDragging = false
+                }
             }
     ) {
         // Floating Glass Time Tooltip Bubble while dragging progress
@@ -174,10 +181,14 @@ fun AppleMusicSlider(
             exit = fadeOut() + scaleOut(),
             modifier = Modifier.align(Alignment.TopStart)
         ) {
-            val thumbXOffsetDp = with(density) { (containerWidthPx * progressFraction - 28.dp.toPx()).coerceAtLeast(0f).toDp() }
             Box(
                 modifier = Modifier
-                    .offset { IntOffset(with(density) { thumbXOffsetDp.toPx() }.roundToInt(), -38.dp.roundToPx()) }
+                    .onSizeChanged { if (it.width > 0) tooltipWidthPx = it.width.toFloat() }
+                    .offset {
+                        val maxX = (containerWidthPx - tooltipWidthPx).coerceAtLeast(0f)
+                        val targetX = (containerWidthPx * progressFraction - tooltipWidthPx / 2f).coerceIn(0f, maxX)
+                        IntOffset(targetX.roundToInt(), -38.dp.roundToPx())
+                    }
                     .shadow(8.dp, RoundedCornerShape(12.dp))
                     .clip(RoundedCornerShape(12.dp))
                     .background(Color(0xFF1E1E22))
@@ -216,7 +227,7 @@ fun AppleMusicSlider(
                 if (isWavy && isPlaying) {
                     val waveLength = 24.dp.toPx()
                     val waveAmplitude = 3.5f.dp.toPx()
-                    val phase = wavePhase
+                    val phase = wavePhaseState?.value ?: 0f
                     val wavePath = Path().apply {
                         moveTo(0f, centerY)
                         var x = 0f

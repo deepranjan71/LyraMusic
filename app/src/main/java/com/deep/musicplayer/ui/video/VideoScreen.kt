@@ -22,14 +22,19 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.annotation.Keep
 import coil.compose.AsyncImage
 import com.deep.musicplayer.Track
 import com.deep.musicplayer.data.innertube.InnerTubeEngine
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.launch
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withContext
 
+@Keep
 data class VideoItem(
     val id: String,
     val title: String,
@@ -39,6 +44,7 @@ data class VideoItem(
     val track: Track,
 )
 
+@Keep
 object VideoSearch {
     suspend fun search(query: String): List<VideoItem> = withContext(Dispatchers.IO) {
         if (query.isBlank()) return@withContext emptyList()
@@ -71,48 +77,41 @@ fun VideoScreen(
     onTrackSelected: (List<Track>, Int) -> Unit,
     initialQuery: String = "",
 ) {
-    val scope = rememberCoroutineScope()
     var query by remember { mutableStateOf(initialQuery) }
     var results by remember { mutableStateOf<List<VideoItem>>(emptyList()) }
     var loading by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
-
-    fun runSearch(qToRun: String = query) {
-        val q = qToRun.trim()
-        if (q.isEmpty()) return
-        loading = true
-        error = null
-        scope.launch {
-            try {
-                results = VideoSearch.search(q)
-                if (results.isEmpty()) error = "No videos found"
-            } catch (e: Exception) {
-                error = "Search failed: ${e.message}"
-            } finally {
-                loading = false
-            }
-        }
-    }
+    var searchRequestId by remember { mutableIntStateOf(0) }
+    var handledSearchRequestId by remember { mutableIntStateOf(0) }
 
     LaunchedEffect(initialQuery) {
         query = initialQuery
-        if (initialQuery.isBlank()) {
+    }
+
+    LaunchedEffect(query, searchRequestId) {
+        val qToRun = query.trim()
+        if (qToRun.length < 2) {
             results = emptyList()
             error = null
             loading = false
             return@LaunchedEffect
         }
 
-        delay(300)
+        if (searchRequestId == handledSearchRequestId) delay(300)
+        handledSearchRequestId = searchRequestId
         loading = true
         error = null
         try {
-            results = VideoSearch.search(initialQuery)
-            if (results.isEmpty()) error = "No videos found"
+            val searchResults = VideoSearch.search(qToRun)
+            currentCoroutineContext().ensureActive()
+            results = searchResults
+            if (results.isEmpty()) error = "No videos found for \"$qToRun\""
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             error = "Video search failed: ${e.message}"
         } finally {
-            loading = false
+            if (currentCoroutineContext().isActive) loading = false
         }
     }
 
@@ -135,21 +134,21 @@ fun VideoScreen(
                         }
                     },
                     keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
-                    keyboardActions = KeyboardActions(onSearch = { runSearch() }),
+                    keyboardActions = KeyboardActions(onSearch = { searchRequestId++ }),
                     shape = RoundedCornerShape(24.dp),
                 )
-                IconButton(onClick = { runSearch() }) { Icon(Icons.Rounded.Search, "Search") }
+                IconButton(onClick = { searchRequestId++ }) { Icon(Icons.Rounded.Search, "Search") }
             }
         }
 
         Box(Modifier.fillMaxSize()) {
             when {
-                loading -> CircularProgressIndicator(Modifier.align(Alignment.Center))
                 error != null -> Text(
                     error.orEmpty(),
                     Modifier.align(Alignment.Center).padding(24.dp),
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
+                results.isEmpty() && loading -> CircularProgressIndicator(Modifier.align(Alignment.Center))
                 else -> LazyColumn(contentPadding = PaddingValues(bottom = 24.dp)) {
                     items(results, key = { it.id }) { video ->
                         VideoRow(video) {
@@ -157,6 +156,12 @@ fun VideoScreen(
                         }
                     }
                 }
+            }
+            if (loading && results.isNotEmpty()) {
+                CircularProgressIndicator(
+                    Modifier.align(Alignment.TopCenter).padding(top = 12.dp).size(24.dp),
+                    strokeWidth = 2.dp,
+                )
             }
         }
     }

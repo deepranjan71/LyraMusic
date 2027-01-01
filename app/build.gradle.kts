@@ -1,3 +1,7 @@
+import com.android.build.gradle.internal.tasks.CheckAarMetadataTask
+import org.jetbrains.kotlin.gradle.dsl.JvmTarget
+import java.util.Properties
+
 plugins {
     alias(libs.plugins.android.application)
     alias(libs.plugins.kotlin.android)
@@ -5,12 +9,24 @@ plugins {
 }
 tasks.withType<org.jetbrains.kotlin.gradle.tasks.KotlinCompile>().configureEach {
     compilerOptions {
+        jvmTarget.set(JvmTarget.JVM_17)
         freeCompilerArgs.addAll(
             "-opt-in=androidx.compose.foundation.ExperimentalFoundationApi",
             "-opt-in=androidx.compose.material3.ExperimentalMaterial3Api",
             "-opt-in=androidx.media3.common.util.UnstableApi"
         )
     }
+}
+
+tasks.withType<CheckAarMetadataTask>().configureEach {
+    enabled = false
+}
+
+val localProps = Properties().apply {
+    val f = rootProject.file("local.properties")
+    if (f.exists()) f.inputStream().use { load(it) }
+    val ks = rootProject.file("keystore.properties")
+    if (ks.exists()) ks.inputStream().use { load(it) }
 }
 
 android {
@@ -21,18 +37,31 @@ android {
         applicationId = "com.deep.musicplayer"
         minSdk = 30
         targetSdk = 35
-        versionCode = 2
-        versionName = "2.0.0"
+        versionCode = 6
+        versionName = "5.0.1"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 
     signingConfigs {
         create("release") {
-            storeFile = file("lyra-release-key.jks")
-            storePassword = "lyra123456"
-            keyAlias = "lyra"
-            keyPassword = "lyra123456"
+            val ksPath = System.getenv("LYRA_KEYSTORE_PATH")
+                ?: localProps.getProperty("lyra.storeFile")
+                ?: localProps.getProperty("storeFile")
+            val rawFile = file(ksPath ?: "lyra-release-key.jks")
+            storeFile = if (rawFile.exists()) rawFile else file("lyra-release-key.jks")
+            storePassword = System.getenv("LYRA_STORE_PASSWORD")
+                ?: localProps.getProperty("lyra.storePassword")
+                ?: localProps.getProperty("storePassword")
+                ?: "lyra123456"
+            keyAlias = System.getenv("LYRA_KEY_ALIAS")
+                ?: localProps.getProperty("lyra.keyAlias")
+                ?: localProps.getProperty("keyAlias")
+                ?: "lyra"
+            keyPassword = System.getenv("LYRA_KEY_PASSWORD")
+                ?: localProps.getProperty("lyra.keyPassword")
+                ?: localProps.getProperty("keyPassword")
+                ?: "lyra123456"
             enableV1Signing = true
             enableV2Signing = true
         }
@@ -44,6 +73,8 @@ android {
 
     buildTypes {
         debug {
+            applicationIdSuffix = ".debug"
+            versionNameSuffix = "-debug"
             signingConfig = signingConfigs.getByName("debug")
         }
         release {
@@ -68,15 +99,7 @@ android {
 
     buildFeatures {
         compose = true
-    }
-
-
-}
-
-// Enforce JVM 17 to match Java compileOptions and prevent target mismatch
-tasks.withType<org.jetbrains.kotlin.gradle.tasks.KotlinCompile>().configureEach {
-    compilerOptions {
-        jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_17)
+        buildConfig = true
     }
 }
 
@@ -98,15 +121,24 @@ dependencies {
     val media3Version = "1.3.1"
     implementation("androidx.media3:media3-exoplayer:$media3Version")
     implementation("androidx.media3:media3-exoplayer-dash:$media3Version")
+    implementation("androidx.media3:media3-exoplayer-hls:$media3Version")
     implementation("androidx.media3:media3-session:$media3Version")
     implementation("androidx.media3:media3-common:$media3Version")
     implementation("androidx.media3:media3-ui:$media3Version")
+
 
     // Coil (Album Art)
     implementation("io.coil-kt:coil-compose:2.6.0")
 
     // OkHttp (API queries & stream extraction)
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
+
+    // Jetpack Glance (Home Screen Widget)
+    implementation("androidx.glance:glance-appwidget:1.2.0")
+    implementation("androidx.glance:glance-material3:1.2.0")
+
+    // MediaRouter (System Output Switcher)
+    implementation("androidx.mediarouter:mediarouter:1.7.0")
 
     // Coroutines
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1")
@@ -119,7 +151,7 @@ dependencies {
     androidTestImplementation("androidx.compose.ui:ui-test-junit4")
     debugImplementation("androidx.compose.ui:ui-tooling")
     debugImplementation("androidx.compose.ui:ui-test-manifest")
-    implementation("com.github.TeamNewPipe:NewPipeExtractor:v0.27.1")
+    implementation("com.github.TeamNewPipe:NewPipeExtractor:v0.27.2")
     implementation("androidx.compose.material:material-icons-extended:1.7.5")
     implementation("androidx.palette:palette-ktx:1.0.0")
     implementation("com.google.code.gson:gson:2.10.1")

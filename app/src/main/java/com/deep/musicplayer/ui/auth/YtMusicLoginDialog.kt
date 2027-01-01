@@ -25,34 +25,37 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import com.deep.musicplayer.data.innertube.InnerTubeCookieManager
+import com.deep.musicplayer.data.innertube.InnerTubeEngine
 import com.deep.musicplayer.data.innertube.YouTubeAccountSync
+import com.deep.musicplayer.data.innertube.YouTubeLibrarySyncManager
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import org.json.JSONObject
 
 private const val MUSIC_ORIGIN = "https://music.youtube.com"
 private const val LOGIN_URL = "https://accounts.google.com/ServiceLogin?ltmpl=music&service=youtube&passive=true&continue=https%3A%2F%2Fmusic.youtube.com%2F"
 
-private const val YTCFG_PROBE = """
-(function () {
-  try {
-    if (!window.ytcfg || !window.ytcfg.get) return null;
-    var get = function (key) {
-      var value = window.ytcfg.get(key);
-      return (value === undefined || value === null || value === '') ? null : String(value);
-    };
-    return JSON.stringify({
-      loggedIn: String(!!window.ytcfg.get('LOGGED_IN')),
-      pageId: get('DELEGATED_SESSION_ID'),
-      userName: get('USER_NAME') || get('ACCOUNT_NAME')
-    });
-  } catch (e) {
-    return null;
-  }
-})()
-"""
+private fun extractMergedYouTubeCookies(): String {
+    val cm = CookieManager.getInstance()
+    cm.flush()
+
+    val merged = linkedMapOf<String, String>()
+    listOf("https://www.youtube.com", "https://music.youtube.com").forEach { url ->
+        cm.getCookie(url)
+            ?.split(";")
+            ?.map { it.trim() }
+            ?.filter { it.contains("=") }
+            ?.forEach { pair ->
+                val name = pair.substringBefore("=").trim()
+                val value = pair.substringAfter("=").trim()
+                if (name.isNotEmpty() && value.isNotEmpty()) {
+                    merged[name] = value
+                }
+            }
+    }
+    return merged.entries.joinToString("; ") { "${it.key}=${it.value}" }
+}
 
 /**
  * YtMusicLoginDialog - YouTube Music Web Sign-In Dialog with WebView Cookie Interceptor
@@ -132,38 +135,52 @@ fun YtMusicLoginDialog(
                                         super.onPageFinished(view, url)
                                         val currentUrl = url.orEmpty()
 
-                                        if (currentUrl.startsWith(MUSIC_ORIGIN) || currentUrl.contains("music.youtube.com")) {
+                                        val isYouTubeHost = currentUrl.startsWith(MUSIC_ORIGIN) ||
+                                            currentUrl.startsWith("https://www.youtube.com") ||
+                                            currentUrl.contains("music.youtube.com") ||
+                                            currentUrl.contains("youtube.com")
+                                        if (!isYouTubeHost) return
+
+                                        val cookies = extractMergedYouTubeCookies()
+
+                                        if (!isCheckingSession && InnerTubeCookieManager.hasApiSid(cookies)) {
                                             isCheckingSession = true
-                                            val cookies = CookieManager.getInstance().getCookie(MUSIC_ORIGIN).orEmpty()
-
-                                            if (InnerTubeCookieManager.hasApiSid(cookies)) {
-                                                CookieManager.getInstance().flush()
-
-                                                view?.evaluateJavascript(YTCFG_PROBE) { rawJson ->
-                                                    var userName: String? = null
-                                                    if (!rawJson.isNullOrBlank() && rawJson != "null") {
-                                                        runCatching {
-                                                            val cleanJson = rawJson.removePrefix("\"").removeSuffix("\"").replace("\\\"", "\"")
-                                                            val obj = JSONObject(cleanJson)
-                                                            userName = obj.optString("userName").takeIf { it.isNotBlank() }
-                                                        }
+                                            CookieManager.getInstance().flush()
+                                            scope.launch {
+                                                val userName = withContext(Dispatchers.IO) {
+                                                    val previousCookie = InnerTubeEngine.cookie
+                                                    InnerTubeEngine.cookie = cookies
+                                                    try {
+                                                        InnerTubeEngine.fetchAccountName()
+                                                    } finally {
+                                                        InnerTubeEngine.cookie = previousCookie
                                                     }
-
-                                                    InnerTubeCookieManager.saveSession(context, cookies, userName)
-                                                    val displayName = InnerTubeCookieManager.userName ?: "YouTube Music Account"
-                                                    Toast.makeText(context, "Signed in as $displayName! Syncing library...", Toast.LENGTH_SHORT).show()
-                                                    scope.launch(Dispatchers.IO) {
-                                                        val count = YouTubeAccountSync.syncAccountData(context)
-                                                        withContext(Dispatchers.Main) {
-                                                            Toast.makeText(context, "Synced $count items from your YouTube Music account!", Toast.LENGTH_LONG).show()
-                                                        }
-                                                    }
-                                                    onSuccess()
-                                                    onDismiss()
                                                 }
-                                            } else {
-                                                isCheckingSession = false
+
+                                                if (userName.isNullOrBlank()) {
+                                                    isCheckingSession = false
+                                                    Toast.makeText(
+                                                        context,
+                                                        "YouTube could not verify this session. Sign in again or use manual cookies.",
+                                                        Toast.LENGTH_LONG,
+                                                    ).show()
+                                                    return@launch
+                                                }
+
+                                                InnerTubeCookieManager.saveSession(context, cookies, userName)
+                                                Toast.makeText(context, "Signed in as $userName! Syncing library...", Toast.LENGTH_SHORT).show()
+                                                scope.launch(Dispatchers.IO) {
+                                                    val count = YouTubeAccountSync.syncAccountData(context)
+                                                    YouTubeLibrarySyncManager.syncIfLoggedIn(force = true)
+                                                    withContext(Dispatchers.Main) {
+                                                        Toast.makeText(context, "Synced $count items from your YouTube Music account!", Toast.LENGTH_LONG).show()
+                                                    }
+                                                }
+                                                onSuccess()
+                                                onDismiss()
                                             }
+                                        } else {
+                                            isCheckingSession = false
                                         }
                                     }
                                 }

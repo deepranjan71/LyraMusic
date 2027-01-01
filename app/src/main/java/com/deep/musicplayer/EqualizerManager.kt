@@ -71,6 +71,7 @@ object EqualizerManager {
     val bandFrequencies = listOf("20", "50", "100", "250", "500", "1K", "2K", "5K", "10K", "20K")
 
     private val bandFrequencyHz = listOf(20f, 50f, 100f, 250f, 500f, 1000f, 2000f, 5000f, 10000f, 20000f)
+    private var isCompareBypassed = false
 
     fun init(context: Context) {
         if (preferences != null) return
@@ -247,14 +248,15 @@ object EqualizerManager {
 
     fun applyAllSettings() {
         try {
-            equalizer?.enabled = isEnabled
-            bassBoost?.enabled = isEnabled
-            virtualizer?.enabled = isEnabled
+            val effectsEnabled = isEnabled && !isCompareBypassed
+            equalizer?.enabled = effectsEnabled
+            bassBoost?.enabled = effectsEnabled
+            virtualizer?.enabled = effectsEnabled
 
             try {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.KITKAT) {
-                    loudnessEnhancer?.enabled = isEnabled && isLoudnessNormalizationEnabled
-                    if (isEnabled && isLoudnessNormalizationEnabled) {
+                    loudnessEnhancer?.enabled = effectsEnabled && isLoudnessNormalizationEnabled
+                    if (effectsEnabled && isLoudnessNormalizationEnabled) {
                         loudnessEnhancer?.setTargetGain(loudnessGainMb)
                     }
                 }
@@ -262,7 +264,7 @@ object EqualizerManager {
                 Log.w(TAG, "LoudnessEnhancer apply error: ${e.message}")
             }
 
-            if (isEnabled) {
+            if (effectsEnabled) {
                 equalizer?.let { eq ->
                     try {
                         val range = eq.bandLevelRange
@@ -301,7 +303,13 @@ object EqualizerManager {
     fun toggleEnable(enable: Boolean) {
         isEnabled = enable
         applyAllSettings()
+        EqStudioDsp.syncWithMasterEnable()
         saveState()
+    }
+
+    fun setCompareBypass(bypass: Boolean) {
+        isCompareBypassed = bypass
+        applyAllSettings()
     }
 
     fun toggleLoudnessNormalization(enable: Boolean) {
@@ -341,7 +349,7 @@ object EqualizerManager {
             current[bandIndex] = levelDb.coerceIn(-15, 15)
             bandLevels = current
             selectedPreset = "Custom"
-            controlMode = "BANDS"
+            if (controlMode != "CURVE") controlMode = "BANDS"
             applyAllSettings()
             saveState()
         }
@@ -351,7 +359,7 @@ object EqualizerManager {
         if (levels.size != bandLevels.size) return
         bandLevels = levels.map { it.coerceIn(-15, 15) }
         selectedPreset = "Custom"
-        controlMode = "BANDS"
+        if (controlMode != "CURVE") controlMode = "BANDS"
         applyAllSettings()
         saveState()
     }

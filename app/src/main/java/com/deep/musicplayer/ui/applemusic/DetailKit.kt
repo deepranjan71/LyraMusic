@@ -196,6 +196,8 @@ fun ActionRow(
     onSecondary: () -> Unit,
     onLyricMix: (() -> Unit)? = null,
     isLyricMixBuilding: Boolean = false,
+    onBestPartAutomix: (() -> Unit)? = null,
+    isBestPartAutomixActive: Boolean = false,
     modifier: Modifier = Modifier,
 ) {
     Row(
@@ -236,7 +238,37 @@ fun ActionRow(
             }
         }
 
-        // 2. Shuffle Button (Translucent Circle)
+        if (onBestPartAutomix != null) {
+            Row(
+                Modifier
+                    .height(48.dp)
+                    .clip(CircleShape)
+                    .background(
+                        if (isBestPartAutomixActive) Color(0xFF00E676).copy(alpha = 0.24f)
+                        else Color.White.copy(alpha = 0.12f)
+                    )
+                    .bouncyClick(onBestPartAutomix)
+                    .padding(horizontal = 10.dp),
+                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Icon(
+                    Icons.Rounded.AutoAwesome,
+                    contentDescription = null,
+                    tint = if (isBestPartAutomixActive) Color(0xFF00E676) else Color.White,
+                    modifier = Modifier.size(17.dp),
+                )
+                Text(
+                    text = if (isBestPartAutomixActive) "Mix On" else "Best Part",
+                    color = Color.White,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                )
+            }
+        }
+
+        // Shuffle Button (Translucent Circle)
         Box(
             Modifier
                 .size(48.dp)
@@ -252,7 +284,7 @@ fun ActionRow(
             )
         }
 
-        // 3. Wide White Pill Play Button (with Play icon and "Play" / "Pause" text)
+        // Wide white Play button
         Row(
             Modifier
                 .weight(1f)
@@ -278,7 +310,7 @@ fun ActionRow(
             )
         }
 
-        // 4. Secondary Action Button (Translucent Circle)
+        // Secondary Action Button (Translucent Circle)
         Box(
             Modifier
                 .size(48.dp)

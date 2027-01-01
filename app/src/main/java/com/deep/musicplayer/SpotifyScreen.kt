@@ -82,7 +82,7 @@ fun SpotifyScreen(
     }
 
     LaunchedEffect(isLoggedIn) {
-        if (isLoggedIn) refreshPlaylists(showResult = false)
+        if (isLoggedIn && spotifyPlaylists.isEmpty()) refreshPlaylists(showResult = false)
     }
 
     val visiblePlaylists = remember(spotifyPlaylists, search, sortMode) {

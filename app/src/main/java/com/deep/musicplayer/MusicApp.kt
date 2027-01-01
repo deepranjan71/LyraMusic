@@ -12,8 +12,10 @@ import coil.memory.MemoryCache
 import com.deep.musicplayer.data.innertube.HomeCache
 import com.deep.musicplayer.data.innertube.InnerTubeCookieManager
 import com.deep.musicplayer.data.innertube.YouTubeAccountSync
+import com.deep.musicplayer.data.innertube.YouTubeLibrarySyncManager
 import com.deep.musicplayer.data.recap.RecapRepository
 import com.deep.musicplayer.data.spotify.SpotifyAuthManager
+import com.deep.musicplayer.data.spotify.SpotifyCanvasVault
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -68,6 +70,7 @@ class MusicApp : Application(), ImageLoaderFactory {
             HomeCache.init(this@MusicApp)
             if (InnerTubeCookieManager.isLoggedIn) {
                 YouTubeAccountSync.syncAccountData(this@MusicApp)
+                YouTubeLibrarySyncManager.syncIfLoggedIn()
             }
         }
 
@@ -82,6 +85,7 @@ class MusicApp : Application(), ImageLoaderFactory {
             RecentlyPlayedManager.init(this@MusicApp)
             RecapRepository.init(this@MusicApp)
             SpotifyAuthManager.init(this@MusicApp)
+            SpotifyCanvasVault.init(this@MusicApp)
             SecurityManager.runSecurityCheck(this@MusicApp)
             initNewPipeSafely()
         }

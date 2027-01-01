@@ -1,5 +1,6 @@
 package com.deep.musicplayer
 
+import android.util.Log
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.material3.MaterialTheme
@@ -15,6 +16,7 @@ import com.deep.musicplayer.ui.applemusic.AppleTrack
 import com.deep.musicplayer.ui.applemusic.ArtistScreen
 import com.deep.musicplayer.ui.applemusic.ArtistUi
 import dev.chrisbanes.haze.HazeState
+import kotlinx.coroutines.CancellationException
 
 @Composable
 fun ArtistDetailScreen(
@@ -39,18 +41,26 @@ fun ArtistDetailScreen(
             isLoading = true
         }
 
-        val page = MusicRepository.getArtistPageByNameOrId(artist.name, artist.id)
-        if (page != null) {
-            parsedPage = page
-            ArtistPageCache.putPage(artist.name, page)
-        }
-        val catalog = MusicRepository.getArtistCatalog(artist.name)
-        if (catalog.topSongs.isNotEmpty() || catalog.albums.isNotEmpty()) {
-            artistCatalog = catalog
-            ArtistPageCache.putCatalog(artist.name, catalog)
-        }
+        try {
+            val page = MusicRepository.getArtistPageByNameOrId(artist.name, artist.id)
+            if (page != null) {
+                parsedPage = page
+                ArtistPageCache.putPage(artist.name, page)
+            }
+            isLoading = false
 
-        isLoading = false
+            val catalog = MusicRepository.getArtistCatalog(artist.name)
+            if (catalog.topSongs.isNotEmpty() || catalog.albums.isNotEmpty()) {
+                artistCatalog = catalog
+                ArtistPageCache.putCatalog(artist.name, catalog)
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.e("ArtistDetailScreen", "Error loading artist for ${artist.name}", e)
+        } finally {
+            isLoading = false
+        }
     }
 
     val page = parsedPage

@@ -143,7 +143,7 @@ fun rememberFoldConnection(
 
             override suspend fun onPostFling(consumed: Velocity, available: Velocity): Velocity {
                 if (hasActiveTrack) {
-                    val vy = available.y
+                    val vy = if (abs(consumed.y) > 0f) consumed.y else available.y
                     if (vy < -250f && fold.fraction < 0.95f) {
                         fold.animateTo(scope, 1f, initialVelocity = -vy / 1000f)
                     } else if (vy > 250f && fold.fraction > 0.05f) {

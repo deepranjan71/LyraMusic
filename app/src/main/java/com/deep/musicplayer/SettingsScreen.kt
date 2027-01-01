@@ -1,5 +1,10 @@
 package com.deep.musicplayer
 
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import android.content.Intent
+import android.net.Uri
 import android.widget.Toast
 import com.deep.musicplayer.AppUpdateInfo
 import com.deep.musicplayer.AppUpdateManager
@@ -8,6 +13,9 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.launch
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import com.deep.musicplayer.data.stats.BackupManager
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.tween
@@ -17,7 +25,10 @@ import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.ScrollState
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import com.deep.musicplayer.ui.applemusic.listGlassCard
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -42,6 +53,14 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.rounded.OpenInNew
+import androidx.compose.material.icons.rounded.AutoAwesome
+import androidx.compose.material.icons.rounded.Code
+import androidx.compose.material.icons.rounded.GraphicEq
+import androidx.compose.material.icons.rounded.Lyrics
+import androidx.compose.material.icons.rounded.Speed
+import androidx.compose.material.icons.rounded.Tune
+import androidx.compose.material.icons.rounded.Verified
 import androidx.compose.material.icons.filled.Album
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.BarChart
@@ -50,6 +69,7 @@ import androidx.compose.material.icons.filled.ChevronRight
 import androidx.compose.material.icons.filled.DarkMode
 import androidx.compose.material.icons.filled.DeleteSweep
 import androidx.compose.material.icons.filled.Download
+import androidx.compose.material.icons.filled.Upload
 import androidx.compose.material.icons.filled.Equalizer
 import androidx.compose.material.icons.filled.Gradient
 import androidx.compose.material.icons.filled.Group
@@ -100,12 +120,14 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -114,10 +136,20 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
 import com.deep.musicplayer.data.innertube.InnerTubeCookieManager
+import com.deep.musicplayer.data.innertube.YouTubeLibrarySyncManager
 import com.deep.musicplayer.data.spotify.SpotifyAuthManager
 import com.deep.musicplayer.data.spotify.SpotifySync
 import com.deep.musicplayer.ui.auth.SpotifyLoginDialog
 import com.deep.musicplayer.ui.auth.YtMusicLoginDialog
+import com.deep.musicplayer.ui.components.YouTubeCookieKeyButton
+import com.deep.musicplayer.ui.components.ManualYouTubeCookieSheet
+import com.deep.musicplayer.ui.applemusic.GlassCard
+import com.deep.musicplayer.ui.applemusic.GlassPill
+import com.deep.musicplayer.ui.applemusic.GlassTier
+import com.deep.musicplayer.ui.applemusic.LocalAppGlassAccent
+import com.deep.musicplayer.ui.applemusic.appGlass
+import com.deep.musicplayer.ui.applemusic.SpotifyCanvasStatusCard
+import com.deep.musicplayer.ui.applemusic.bouncyClick
 import com.deep.musicplayer.ui.settings.BackgroundEffectSelector
 import com.deep.musicplayer.ui.theme.SpatialFlowColors
 import kotlinx.coroutines.launch
@@ -242,7 +274,7 @@ private fun MainSettingsHub(
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .background(MaterialTheme.colorScheme.background)
+            .background(Color.Transparent)
             .statusBarsPadding()
             .verticalScroll(scrollState)
     ) {
@@ -422,11 +454,11 @@ private fun MainSettingsHub(
 
         // 5. STORAGE & DOWNLOADS
         SearchableSettingsGroup(search, header = "Storage & Cache") {
-            row("Storage & Offline Cache", "downloads", "clear cache", "disk space", "offline") {
+            row("Storage & Offline Cache", "downloads", "clear cache", "disk space", "offline", "backup", "restore", "export", "import") {
                 SettingsRow(
                     icon = Icons.Default.Storage,
                     title = "Storage & Offline Cache",
-                    subtitle = "Manage offline audio and clear cache",
+                    subtitle = "Backup & restore library, manage offline audio and cache",
                     onClick = { onNavigate(SettingsPage.STORAGE) }
                 )
             }
@@ -748,8 +780,59 @@ private fun AppearanceSubPage(onBack: () -> Unit) {
 @Composable
 private fun StorageSubPage(onBack: () -> Unit) {
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    var isBackupBusy by remember { mutableStateOf(false) }
+
+    val exportLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("application/json")
+    ) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        scope.launch {
+            isBackupBusy = true
+            val ok = BackupManager.exportToUri(context, uri)
+            isBackupBusy = false
+            Toast.makeText(
+                context,
+                if (ok) "Backup exported successfully!" else "Failed to export backup",
+                Toast.LENGTH_LONG
+            ).show()
+        }
+    }
+
+    val importLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        scope.launch {
+            isBackupBusy = true
+            val ok = BackupManager.importFromUri(context, uri)
+            isBackupBusy = false
+            Toast.makeText(
+                context,
+                if (ok) "Backup restored successfully!" else "Failed to import backup",
+                Toast.LENGTH_LONG
+            ).show()
+        }
+    }
+
     SubPageLayout(title = "Storage & Offline Cache", onBack = onBack) {
         Column(modifier = Modifier.padding(horizontal = 16.dp)) {
+            SettingsRow(
+                icon = Icons.Default.Upload,
+                title = "Export Backup (JSON)",
+                subtitle = if (isBackupBusy) "Working..." else "Save liked songs and playlists to a file",
+                onClick = if (isBackupBusy) null else {
+                    { exportLauncher.launch(BackupManager.suggestedBackupName()) }
+                }
+            )
+            SettingsRow(
+                icon = Icons.Default.Download,
+                title = "Import Backup (JSON)",
+                subtitle = if (isBackupBusy) "Working..." else "Restore liked songs and playlists from a backup file",
+                onClick = if (isBackupBusy) null else {
+                    { importLauncher.launch(arrayOf("application/json", "*/*")) }
+                }
+            )
             SettingsRow(
                 icon = Icons.Default.DeleteSweep,
                 title = "Clear Image & Audio Cache",
@@ -771,77 +854,358 @@ private fun StorageSubPage(onBack: () -> Unit) {
 
 @Composable
 private fun AboutSubPage(onBack: () -> Unit) {
+    val context = LocalContext.current
+    val accent = LocalAppGlassAccent.current
+    val versionName = AppUpdateManager.CURRENT_VERSION_NAME
+
+    fun copyVersionInfo() {
+        val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+        if (clipboard == null) {
+            Toast.makeText(context, "Clipboard unavailable", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val info = "Lyra Music Player $versionName • Built by Deep Ranjan • Android ${android.os.Build.VERSION.RELEASE}"
+        clipboard.setPrimaryClip(ClipData.newPlainText("Lyra Version", info))
+        Toast.makeText(context, "Copied build info", Toast.LENGTH_SHORT).show()
+    }
+
+    fun openGitHub() {
+        runCatching {
+            context.startActivity(
+                Intent(Intent.ACTION_VIEW, Uri.parse("https://github.com/deepranjan71/LyraMusic"))
+            )
+        }.onFailure {
+            Toast.makeText(context, "Could not open browser", Toast.LENGTH_SHORT).show()
+        }
+    }
+
     SubPageLayout(title = "About Lyra", onBack = onBack) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(horizontal = 8.dp),
-            horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.spacedBy(16.dp)
         ) {
-            Spacer(modifier = Modifier.height(8.dp))
-            Surface(
-                shape = CircleShape,
-                color = MaterialTheme.colorScheme.primary.copy(alpha = 0.15f),
-                modifier = Modifier.size(80.dp)
-            ) {
-                Box(contentAlignment = Alignment.Center) {
-                    Icon(
-                        imageVector = Icons.Default.MusicNote,
-                        contentDescription = null,
-                        tint = MaterialTheme.colorScheme.primary,
-                        modifier = Modifier.size(40.dp)
+            val heroShape = RoundedCornerShape(28.dp)
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .appGlass(shape = heroShape, tier = GlassTier.SUBTLE, sampleBackdrop = false)
+                    .background(
+                        Brush.verticalGradient(
+                            0f to accent.copy(alpha = 0.28f),
+                            0.55f to Color(0xFF5E5CE6).copy(alpha = 0.12f),
+                            1f to Color.Transparent
+                        ),
+                        shape = heroShape
                     )
+                    .padding(horizontal = 22.dp, vertical = 26.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    Box(
+                        modifier = Modifier
+                            .size(92.dp)
+                            .clip(CircleShape)
+                            .background(
+                                Brush.radialGradient(
+                                    listOf(accent.copy(alpha = 0.45f), Color.Transparent)
+                                )
+                            ),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(74.dp)
+                                .appGlass(shape = CircleShape, tier = GlassTier.CHROME, sampleBackdrop = false)
+                                .border(
+                                    1.dp,
+                                    Brush.verticalGradient(
+                                        listOf(
+                                            Color.White.copy(alpha = 0.55f),
+                                            Color.White.copy(alpha = 0.10f)
+                                        )
+                                    ),
+                                    CircleShape
+                                ),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Image(
+                                painter = painterResource(id = R.drawable.app_logo_mark),
+                                contentDescription = "Lyra Music Logo",
+                                modifier = Modifier.size(56.dp).clip(CircleShape)
+                            )
+                        }
+                    }
+                    Spacer(Modifier.height(14.dp))
+                    Text(
+                        "Lyra Music",
+                        fontSize = 28.sp,
+                        fontWeight = FontWeight.ExtraBold,
+                        letterSpacing = (-0.5).sp,
+                        color = Color.White
+                    )
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        "Pure sound. Fluid Liquid Glass.",
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = Color.White.copy(alpha = 0.68f),
+                        textAlign = TextAlign.Center
+                    )
+                    Spacer(Modifier.height(14.dp))
+                    GlassPill(
+                        selected = true,
+                        onClick = ::copyVersionInfo,
+                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp)
+                    ) {
+                        Icon(Icons.Rounded.AutoAwesome, null, tint = Color.White, modifier = Modifier.size(13.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text(
+                            "$versionName • 120Hz",
+                            color = Color.White,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
                 }
+            }
+
+            val creatorShape = RoundedCornerShape(26.dp)
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .appGlass(shape = creatorShape, tier = GlassTier.SUBTLE, sampleBackdrop = false)
+                    .background(
+                        Brush.linearGradient(
+                            listOf(
+                                accent.copy(alpha = 0.24f),
+                                Color(0xFFBF5AF2).copy(alpha = 0.14f),
+                                Color.Transparent
+                            )
+                        ),
+                        shape = creatorShape
+                    )
+                    .padding(18.dp)
+            ) {
+                Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                        Box(
+                            modifier = Modifier
+                                .size(58.dp)
+                                .clip(CircleShape)
+                                .background(Brush.linearGradient(listOf(accent, Color(0xFF5E5CE6))))
+                                .border(
+                                    1.2.dp,
+                                    Brush.verticalGradient(
+                                        listOf(
+                                            Color.White.copy(alpha = 0.65f),
+                                            Color.White.copy(alpha = 0.12f)
+                                        )
+                                    ),
+                                    CircleShape
+                                ),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Image(
+                                painter = painterResource(id = R.drawable.dev_avatar),
+                                contentDescription = "Deep Ranjan Profile Picture",
+                                contentScale = ContentScale.Crop,
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .clip(CircleShape)
+                            )
+                        }
+                        Spacer(Modifier.width(14.dp))
+                        Column(Modifier.weight(1f)) {
+                            Text(
+                                "DESIGNED & ENGINEERED BY",
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.ExtraBold,
+                                letterSpacing = 1.sp,
+                                color = accent.copy(alpha = 0.95f)
+                            )
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Text("Deep Ranjan", fontSize = 22.sp, fontWeight = FontWeight.ExtraBold, color = Color.White)
+                                Icon(
+                                    Icons.Rounded.Verified,
+                                    "Verified Creator",
+                                    tint = Color(0xFF64D2FF),
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            }
+                            Text(
+                                "Creator & Lead Android Developer",
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Medium,
+                                color = Color.White.copy(alpha = 0.68f)
+                            )
+                        }
+                    }
+                    HorizontalDivider(color = Color.White.copy(alpha = 0.10f), thickness = 0.5.dp)
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Icon(Icons.Rounded.Code, null, tint = Color.White.copy(alpha = 0.70f), modifier = Modifier.size(16.dp))
+                            Text("github.com/deepranjan71", fontSize = 12.sp, color = Color.White.copy(alpha = 0.78f))
+                        }
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(5.dp),
+                            modifier = Modifier
+                                .appGlass(shape = CircleShape, tier = GlassTier.CHROME, sampleBackdrop = false)
+                                .bouncyClick(::openGitHub)
+                                .padding(horizontal = 12.dp, vertical = 6.dp)
+                        ) {
+                            Text("GitHub", color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                            Icon(
+                                Icons.AutoMirrored.Rounded.OpenInNew,
+                                "Open GitHub",
+                                tint = Color.White.copy(alpha = 0.85f),
+                                modifier = Modifier.size(13.dp)
+                            )
+                        }
+                    }
+                }
+            }
+
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                AboutFeatureBentoTile(
+                    icon = Icons.Rounded.Speed,
+                    title = "120Hz Glass",
+                    subtitle = "Pure AMOLED UI",
+                    glowColor = Color(0xFF64D2FF),
+                    modifier = Modifier.weight(1f)
+                )
+                AboutFeatureBentoTile(
+                    icon = Icons.Rounded.Tune,
+                    title = "DJ Automix",
+                    subtitle = "BPM & Key Sync",
+                    glowColor = Color(0xFF30D158),
+                    modifier = Modifier.weight(1f)
+                )
+            }
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                AboutFeatureBentoTile(
+                    icon = Icons.Rounded.GraphicEq,
+                    title = "Studio EQ",
+                    subtitle = "Curve & Reverb",
+                    glowColor = Color(0xFFBF5AF2),
+                    modifier = Modifier.weight(1f)
+                )
+                AboutFeatureBentoTile(
+                    icon = Icons.Rounded.Lyrics,
+                    title = "Live Lyrics",
+                    subtitle = "Syllable Glow",
+                    glowColor = Color(0xFFFF9F0A),
+                    modifier = Modifier.weight(1f)
+                )
+            }
+
+            GlassCard(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(24.dp),
+                contentPadding = PaddingValues(horizontal = 18.dp, vertical = 14.dp)
+            ) {
+                Text(
+                    "BUILD & ENGINE",
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.ExtraBold,
+                    letterSpacing = 0.9.sp,
+                    color = Color.White.copy(alpha = 0.50f),
+                    modifier = Modifier.padding(bottom = 8.dp)
+                )
+                AboutDetailRow("Version", versionName)
+                AboutSpecDivider()
+                AboutDetailRow("Developer", "Deep Ranjan")
+                AboutSpecDivider()
+                AboutDetailRow("Audio Pipeline", "Media3 ExoPlayer & DSP")
+                AboutSpecDivider()
+                AboutDetailRow("Streaming Core", "InnerTube & Spotify Sync")
+                AboutSpecDivider()
+                AboutDetailRow("UI Framework", "Jetpack Compose • Liquid Glass")
+            }
+
+            GlassCard(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(24.dp),
+                contentPadding = PaddingValues(18.dp)
+            ) {
+                Text("About the App", fontSize = 16.sp, fontWeight = FontWeight.Bold, color = Color.White)
+                Spacer(Modifier.height(6.dp))
+                Text(
+                    "Lyra Music is a high-fidelity Android music player crafted with obsession for detail—combining real-time DJ Automix transitions, syllable-synced karaoke lyrics, a sculpted Studio Equalizer, and an ultra-smooth 120Hz AMOLED Liquid Glass interface.",
+                    fontSize = 13.5.sp,
+                    lineHeight = 21.sp,
+                    color = Color.White.copy(alpha = 0.74f)
+                )
             }
 
             Text(
-                text = "Lyra Music Player",
-                style = MaterialTheme.typography.headlineMedium,
-                fontWeight = FontWeight.Bold,
-                color = Color.White
+                "Crafted with precision by Deep Ranjan",
+                fontSize = 12.sp,
+                fontWeight = FontWeight.Medium,
+                color = Color.White.copy(alpha = 0.45f),
+                textAlign = TextAlign.Center,
+                modifier = Modifier.fillMaxWidth().padding(top = 6.dp, bottom = 12.dp)
             )
-
-            Surface(
-                shape = RoundedCornerShape(20.dp),
-                color = Color.White.copy(alpha = 0.08f),
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Column(
-                    modifier = Modifier.padding(20.dp),
-                    verticalArrangement = Arrangement.spacedBy(14.dp)
-                ) {
-                    AboutDetailRow(label = "App Version", value = "v4.5.0-beta")
-                    AboutDetailRow(label = "Developer", value = "Deep Ranjan")
-                    AboutDetailRow(label = "Audio Engine", value = "Media3 ExoPlayer & InnerTube")
-                    AboutDetailRow(label = "Build Type", value = "Production • 120Hz Liquid Glass UI")
-                }
-            }
-
-            Surface(
-                shape = RoundedCornerShape(20.dp),
-                color = Color.White.copy(alpha = 0.05f),
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Column(
-                    modifier = Modifier.padding(20.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    Text(
-                        text = "About Lyra",
-                        style = MaterialTheme.typography.titleMedium,
-                        fontWeight = FontWeight.Bold,
-                        color = Color.White
-                    )
-                    Text(
-                        text = "Lyra is a high-fidelity, Apple Music & Spotify inspired Android music streaming application built with Jetpack Compose. Featuring live time-synced karaoke lyrics, automated DJ mixing, and crystal-clear high-resolution audio streaming.",
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = Color.White.copy(alpha = 0.75f)
-                    )
-                }
-            }
         }
     }
+}
+
+@Composable
+private fun AboutFeatureBentoTile(
+    icon: ImageVector,
+    title: String,
+    subtitle: String,
+    glowColor: Color,
+    modifier: Modifier = Modifier
+) {
+    val shape = RoundedCornerShape(22.dp)
+    Row(
+        modifier = modifier
+            .appGlass(shape = shape, tier = GlassTier.SUBTLE, sampleBackdrop = false)
+            .background(
+                Brush.linearGradient(listOf(glowColor.copy(alpha = 0.20f), Color.Transparent)),
+                shape = shape
+            )
+            .padding(horizontal = 13.dp, vertical = 14.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Box(
+            modifier = Modifier
+                .size(36.dp)
+                .clip(CircleShape)
+                .background(glowColor.copy(alpha = 0.20f))
+                .border(0.6.dp, glowColor.copy(alpha = 0.45f), CircleShape),
+            contentAlignment = Alignment.Center
+        ) {
+            Icon(icon, contentDescription = title, tint = glowColor, modifier = Modifier.size(18.dp))
+        }
+        Spacer(Modifier.width(10.dp))
+        Column(Modifier.weight(1f)) {
+            Text(title, color = Color.White, fontSize = 14.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Text(subtitle, color = Color.White.copy(alpha = 0.58f), fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        }
+    }
+}
+
+@Composable
+private fun AboutSpecDivider() {
+    HorizontalDivider(
+        color = Color.White.copy(alpha = 0.08f),
+        thickness = 0.5.dp,
+        modifier = Modifier.padding(vertical = 10.dp)
+    )
 }
 
 @Composable
@@ -899,7 +1263,7 @@ private fun UpdateSubPage(onBack: () -> Unit) {
                     modifier = Modifier.padding(20.dp),
                     verticalArrangement = Arrangement.spacedBy(14.dp)
                 ) {
-                    AboutDetailRow(label = "Current Version", value = "v4.5.0-beta")
+                    AboutDetailRow(label = "Current Version", value = AppUpdateManager.CURRENT_VERSION_NAME)
                     AboutDetailRow(label = "Release Channel", value = "Stable & Beta Release")
                     AboutDetailRow(label = "Update Status", value = "Up to date")
                 }
@@ -910,7 +1274,7 @@ private fun UpdateSubPage(onBack: () -> Unit) {
                     scope.launch {
                         isChecking = true
                         val info = withContext(Dispatchers.IO) {
-                            runCatching { AppUpdateManager.checkForUpdates(450) }.getOrNull()
+                            runCatching { AppUpdateManager.checkForUpdates() }.getOrNull()
                         }
                         isChecking = false
                         if (info != null) {
@@ -918,7 +1282,7 @@ private fun UpdateSubPage(onBack: () -> Unit) {
                                 updateInfoDialog = info
                                 showUpdateDialog = true
                             } else {
-                                Toast.makeText(context, "You are using the latest version (v4.5.0-beta)", Toast.LENGTH_SHORT).show()
+                                Toast.makeText(context, "You are using the latest version (${AppUpdateManager.CURRENT_VERSION_NAME})", Toast.LENGTH_SHORT).show()
                             }
                         } else {
                             Toast.makeText(context, "Could not check for updates. Please check your internet connection.", Toast.LENGTH_SHORT).show()
@@ -1003,7 +1367,9 @@ internal fun AccountCard(
     onSignIn: () -> Unit
 ) {
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     var showYtLoginDialog by remember { mutableStateOf(false) }
+    var showManualYtSheet by remember { mutableStateOf(false) }
 
     if (showYtLoginDialog) {
         YtMusicLoginDialog(
@@ -1011,6 +1377,19 @@ internal fun AccountCard(
             onSuccess = {
                 showYtLoginDialog = false
                 Toast.makeText(context, "YouTube Music Account Synchronized!", Toast.LENGTH_SHORT).show()
+            }
+        )
+    }
+
+    if (showManualYtSheet) {
+        ManualYouTubeCookieSheet(
+            onDismiss = { showManualYtSheet = false },
+            onAuthenticated = { cookieHeader, accountName ->
+                InnerTubeCookieManager.saveSession(context, cookieHeader, accountName)
+                scope.launch(Dispatchers.IO) {
+                    YouTubeLibrarySyncManager.syncIfLoggedIn(force = true)
+                }
+                Toast.makeText(context, "Signed in as ${accountName ?: "YouTube User"}", Toast.LENGTH_SHORT).show()
             }
         )
     }
@@ -1054,7 +1433,9 @@ internal fun AccountCard(
                 overflow = TextOverflow.Ellipsis,
             )
         }
-        Spacer(Modifier.width(8.dp))
+        Spacer(Modifier.width(6.dp))
+        YouTubeCookieKeyButton(onClick = { showManualYtSheet = true })
+        Spacer(Modifier.width(6.dp))
         if (signedIn) {
             TextButton(onClick = { InnerTubeCookieManager.logout(context) }) {
                 Text("Sign Out")
@@ -1082,83 +1463,90 @@ internal fun SpotifyAccountCard() {
         )
     }
 
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .heightIn(min = 64.dp)
-            .padding(horizontal = ROW_INSET, vertical = 10.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        Surface(
-            shape = CircleShape,
-            color = Color(0xFF1ED760),
-            modifier = Modifier.size(40.dp),
+    Column(modifier = Modifier.fillMaxWidth()) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(min = 64.dp)
+                .padding(horizontal = ROW_INSET, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
         ) {
-            Box(contentAlignment = Alignment.Center) {
-                if (!SpotifyAuthManager.userAvatar.isNullOrBlank()) {
-                    AsyncImage(
-                        model = SpotifyAuthManager.userAvatar,
-                        contentDescription = "Spotify profile",
-                        modifier = Modifier.fillMaxSize().clip(CircleShape),
-                        contentScale = ContentScale.Crop
-                    )
-                } else {
-                    Icon(
-                        imageVector = Icons.Default.MusicNote,
-                        contentDescription = "Spotify account",
-                        tint = Color.Black,
-                        modifier = Modifier.size(22.dp),
-                    )
-                }
-            }
-        }
-        Spacer(Modifier.width(ICON_GAP))
-        Column(Modifier.weight(1f)) {
-            Text(
-                text = if (SpotifyAuthManager.isLoggedIn) SpotifyAuthManager.userName ?: "Spotify Account" else "Sign in to Spotify",
-                style = MaterialTheme.typography.bodyLarge,
-                fontWeight = FontWeight.Medium,
-                color = MaterialTheme.colorScheme.onSurface,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
-            Text(
-                text = if (SpotifyAuthManager.isLoggedIn) "Import playlists & liked songs" else "Sync Spotify library & playlists",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
-        }
-        Spacer(Modifier.width(8.dp))
-        if (SpotifyAuthManager.isLoggedIn) {
-            TextButton(
-                onClick = {
-                    SpotifySync.start(context) { count ->
-                        val syncError = SpotifyAuthManager.lastSyncError
-                        val message = when {
-                            syncError != null && count > 0 -> "Synced $count items, but Spotify playlists did not sync: $syncError"
-                            syncError != null -> syncError
-                            count > 0 -> "Synced $count items from Spotify!"
-                            else -> "No Spotify library items were returned."
-                        }
-                        Toast.makeText(context, message, Toast.LENGTH_LONG).show()
+            Surface(
+                shape = CircleShape,
+                color = Color(0xFF1ED760),
+                modifier = Modifier.size(40.dp),
+            ) {
+                Box(contentAlignment = Alignment.Center) {
+                    if (!SpotifyAuthManager.userAvatar.isNullOrBlank()) {
+                        AsyncImage(
+                            model = SpotifyAuthManager.userAvatar,
+                            contentDescription = "Spotify profile",
+                            modifier = Modifier.fillMaxSize().clip(CircleShape),
+                            contentScale = ContentScale.Crop
+                        )
+                    } else {
+                        Icon(
+                            imageVector = Icons.Default.MusicNote,
+                            contentDescription = "Spotify account",
+                            tint = Color.Black,
+                            modifier = Modifier.size(22.dp),
+                        )
                     }
                 }
-            ) {
-                Text("Sync")
             }
-            TextButton(onClick = { SpotifyAuthManager.logout(context) }) {
-                Text("Sign Out")
+            Spacer(Modifier.width(ICON_GAP))
+            Column(Modifier.weight(1f)) {
+                Text(
+                    text = if (SpotifyAuthManager.isLoggedIn) SpotifyAuthManager.userName ?: "Spotify Account" else "Sign in to Spotify",
+                    style = MaterialTheme.typography.bodyLarge,
+                    fontWeight = FontWeight.Medium,
+                    color = MaterialTheme.colorScheme.onSurface,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                    text = if (SpotifyAuthManager.isLoggedIn) "Import playlists & liked songs" else "Sync Spotify library & playlists",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
             }
-        } else {
-            Button(
-                onClick = { showSpotifyLoginDialog = true },
-                colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF1ED760), contentColor = Color.Black)
-            ) {
-                Text("Sign In", fontWeight = FontWeight.Bold)
+            Spacer(Modifier.width(8.dp))
+            if (SpotifyAuthManager.isLoggedIn) {
+                TextButton(
+                    onClick = {
+                        SpotifySync.start(context) { count ->
+                            val syncError = SpotifyAuthManager.lastSyncError
+                            val message = when {
+                                syncError != null && count > 0 -> "Synced $count items, but Spotify playlists did not sync: $syncError"
+                                syncError != null -> syncError
+                                count > 0 -> "Synced $count items from Spotify!"
+                                else -> "No Spotify library items were returned."
+                            }
+                            Toast.makeText(context, message, Toast.LENGTH_LONG).show()
+                        }
+                    }
+                ) {
+                    Text("Sync")
+                }
+                TextButton(onClick = { SpotifyAuthManager.logout(context) }) {
+                    Text("Sign Out")
+                }
+            } else {
+                Button(
+                    onClick = { showSpotifyLoginDialog = true },
+                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF1ED760), contentColor = Color.Black)
+                ) {
+                    Text("Sign In", fontWeight = FontWeight.Bold)
+                }
             }
         }
+
+        SpotifyCanvasStatusCard(
+            modifier = Modifier.padding(horizontal = ROW_INSET, vertical = 8.dp),
+            autoVerifyOnAppear = false,
+        )
     }
 }
 
@@ -1241,8 +1629,7 @@ internal fun SettingsGroup(
         modifier = Modifier
             .fillMaxWidth()
             .padding(horizontal = GROUP_INSET)
-            .clip(GroupShape)
-            .background(MaterialTheme.colorScheme.surfaceVariant)
+            .listGlassCard(20.dp)
     ) {
         content()
     }

@@ -16,6 +16,11 @@ import android.os.Bundle
 import android.os.Environment
 import android.util.Log
 import android.view.Display
+import android.app.PictureInPictureParams
+import android.content.res.Configuration
+import android.os.SystemClock
+import android.util.Rational
+import android.view.WindowManager
 import android.widget.Toast
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -90,6 +95,7 @@ import androidx.compose.runtime.CompositionLocalProvider
 import com.deep.musicplayer.ui.applemusic.LocalAppGlassAccent
 import com.deep.musicplayer.ui.applemusic.LocalAppHazeState
 import com.deep.musicplayer.ui.applemusic.AlbumScreen
+import com.deep.musicplayer.ui.applemusic.AmbientGlassCanvas
 import com.deep.musicplayer.ui.applemusic.AppleMusicHomeScreenWrapper
 import com.deep.musicplayer.ui.applemusic.ArtistScreen
 import com.deep.musicplayer.ui.applemusic.FoldState
@@ -110,6 +116,43 @@ import kotlin.math.abs
 class MainActivity : ComponentActivity() {
     private var mediaController: MediaController? = null
 
+    var isInPipMode by mutableStateOf(false)
+        private set
+
+    fun updatePipParams(shouldAutoEnter: Boolean) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
+        val builder = PictureInPictureParams.Builder()
+            .setAspectRatio(Rational(16, 9))
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            builder.setAutoEnterEnabled(shouldAutoEnter)
+            builder.setSeamlessResizeEnabled(true)
+        }
+        setPictureInPictureParams(builder.build())
+    }
+
+    override fun onPictureInPictureModeChanged(
+        isInPictureInPictureMode: Boolean,
+        newConfig: Configuration,
+    ) {
+        super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
+        isInPipMode = isInPictureInPictureMode
+    }
+
+    override fun onUserLeaveHint() {
+        super.onUserLeaveHint()
+        if (Build.VERSION.SDK_INT in Build.VERSION_CODES.O until Build.VERSION_CODES.S &&
+            SettingsManager.isVideoModeEnabled &&
+            mediaController?.isPlaying == true &&
+            QueueManager.currentTrack != null
+        ) {
+            enterPictureInPictureMode(
+                PictureInPictureParams.Builder()
+                    .setAspectRatio(Rational(16, 9))
+                    .build()
+            )
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge(
@@ -117,7 +160,18 @@ class MainActivity : ComponentActivity() {
             navigationBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT)
         )
 
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            window.attributes = window.attributes.apply {
+                layoutInDisplayCutoutMode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+                } else {
+                    WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+                }
+            }
+        }
+
         EqualizerManager.init(this)
+        EqStudioDsp.init(this)
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             if (ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
@@ -175,8 +229,14 @@ class MainActivity : ComponentActivity() {
 
                         DisposableEffect(Unit) {
                             val listener = Runnable {
-                                mediaController = controllerFuture.get()
-                                isControllerReady = true
+                                runCatching { controllerFuture.get() }
+                                    .onSuccess {
+                                        mediaController = it
+                                        isControllerReady = true
+                                    }
+                                    .onFailure {
+                                        Log.e("MainActivity", "MediaController bind failed: ${it.message}", it)
+                                    }
                             }
                             controllerFuture.addListener(listener, ContextCompat.getMainExecutor(this@MainActivity))
                             onDispose {
@@ -187,7 +247,10 @@ class MainActivity : ComponentActivity() {
 
                         val controller = mediaController
                         if (isControllerReady && controller != null) {
-                            AppleMusicRoot(controller = controller)
+                            AppleMusicRoot(
+                                controller = controller,
+                                activeDominantColors = activeDominantColors
+                            )
                         } else {
                             Box(
                                 modifier = Modifier
@@ -266,7 +329,10 @@ class MainActivity : ComponentActivity() {
 
 @OptIn(UnstableApi::class, ExperimentalSharedTransitionApi::class)
 @Composable
-fun AppleMusicRoot(controller: MediaController) {
+fun AppleMusicRoot(
+    controller: MediaController,
+    activeDominantColors: DominantColors
+) {
     val context = LocalContext.current
     val coroutineScope = rememberCoroutineScope()
 
@@ -281,11 +347,35 @@ fun AppleMusicRoot(controller: MediaController) {
     var isResolvingStream by remember { mutableStateOf(false) }
 
     var isPlaying by remember { mutableStateOf(controller.isPlaying) }
+    var activeMediaItemId by remember { mutableStateOf(controller.currentMediaItem?.mediaId) }
     var currentTrackTitle by remember { mutableStateOf(controller.currentMediaItem?.mediaMetadata?.title?.toString().orEmpty()) }
     var currentTrackArtist by remember { mutableStateOf(controller.currentMediaItem?.mediaMetadata?.artist?.toString().orEmpty()) }
     var currentArtworkUri by remember { mutableStateOf(controller.currentMediaItem?.mediaMetadata?.artworkUri?.toString().orEmpty()) }
     val positionState = remember { mutableLongStateOf(0L) }
     val positionProvider = remember(controller) { { positionState.longValue } }
+    var seekLockUntilMs by remember { mutableLongStateOf(0L) }
+
+    val onSeekTo: (Long) -> Unit = { pos ->
+        val durationMs = controller.duration.takeIf { it > 0L }
+        val safePos = if (durationMs != null) pos.coerceIn(0L, durationMs) else pos.coerceAtLeast(0L)
+        val mediaItemIndex = controller.currentMediaItemIndex
+        when {
+            mediaItemIndex >= 0 && controller.isCommandAvailable(Player.COMMAND_SEEK_TO_MEDIA_ITEM) -> {
+                positionState.longValue = safePos
+                seekLockUntilMs = SystemClock.elapsedRealtime() + 650L
+                controller.seekTo(mediaItemIndex, safePos)
+            }
+            controller.isCommandAvailable(Player.COMMAND_SEEK_IN_CURRENT_MEDIA_ITEM) -> {
+                positionState.longValue = safePos
+                seekLockUntilMs = SystemClock.elapsedRealtime() + 650L
+                controller.seekTo(safePos)
+            }
+            else -> {
+                Log.w("MainActivity", "Seek ignored: the active media item does not expose a seek command")
+                positionState.longValue = controller.currentPosition.coerceAtLeast(0L)
+            }
+        }
+    }
     var totalDuration by remember { mutableLongStateOf(0L) }
     val playerSheetState = rememberPlayerSheetState()
     val isPlayerExpanded by remember {
@@ -297,7 +387,7 @@ fun AppleMusicRoot(controller: MediaController) {
         onDispose { MusicVideoEngine.attach(null) }
     }
 
-    LaunchedEffect(Unit) {
+    DisposableEffect(Unit) {
         MusicNavigator.onOpenAlbum = { album ->
             coroutineScope.launch { playerSheetState.collapse() }
             selectedAlbum = album
@@ -305,6 +395,10 @@ fun AppleMusicRoot(controller: MediaController) {
         MusicNavigator.onOpenArtist = { artist ->
             coroutineScope.launch { playerSheetState.collapse() }
             selectedArtist = artist
+        }
+        onDispose {
+            MusicNavigator.onOpenAlbum = null
+            MusicNavigator.onOpenArtist = null
         }
     }
 
@@ -332,6 +426,7 @@ fun AppleMusicRoot(controller: MediaController) {
     }
 
     fun playTrack(track: Track, broadcast: Boolean = true) {
+        activeMediaItemId = track.id
         currentTrackTitle = track.title
         currentTrackArtist = track.artist
         currentArtworkUri = track.thumbnailUrl
@@ -348,12 +443,16 @@ fun AppleMusicRoot(controller: MediaController) {
         coroutineScope.launch {
             val uriStr = withContext(Dispatchers.IO) {
                 val localTrackUri = track.audioUri?.takeIf { it.isNotBlank() }
-                val localFile = getLocalTrackFile(context, track)
+                val localFile = DownloadedSongsManager.getLocalTrackFile(context, track)
+                    ?: getLocalTrackFile(context, track)
                 when {
                     localTrackUri != null -> localTrackUri
                     localFile != null && localFile.exists() -> Uri.fromFile(localFile).toString()
                     track.id.startsWith("yt_") -> "ytid://${track.id.removePrefix("yt_")}"
-                    else -> track.id
+                    track.id.startsWith("http://") || track.id.startsWith("https://") ||
+                        track.id.startsWith("content://") || track.id.startsWith("file://") ||
+                        track.id.startsWith("ytid://") -> track.id
+                    else -> "ytid://${track.id}"
                 }
             }
 
@@ -376,13 +475,11 @@ fun AppleMusicRoot(controller: MediaController) {
         }
     }
 
-// ...existing code...
-
     LaunchedEffect(Unit) {
         coroutineScope.launch(Dispatchers.IO) {
             try {
-                val updateInfo = AppUpdateManager.checkForUpdates(450)
-                if (updateInfo.isUpdateAvailable) {
+                val updateInfo = AppUpdateManager.checkForUpdates(BuildConfig.VERSION_CODE)
+                if (updateInfo != null && updateInfo.isUpdateAvailable) {
                     withContext(Dispatchers.Main) {
                         availableUpdateInfo = updateInfo
                         showUpdateDialog = true
@@ -393,7 +490,9 @@ fun AppleMusicRoot(controller: MediaController) {
                 Log.w("MainActivity", "Background update check error: ${e.message}")
             }
         }
+    }
 
+    DisposableEffect(controller) {
         SleepTimerManager.onTimerFinished = {
             controller.pause()
         }
@@ -419,6 +518,11 @@ fun AppleMusicRoot(controller: MediaController) {
                 controller.seekTo(remoteSeekMs)
             }
         }
+        onDispose {
+            SleepTimerManager.onTimerFinished = null
+            QueueManager.onRepeatModeChanged = null
+            TogetherSessionManager.onRemotePlaybackEvent = null
+        }
     }
 
     LaunchedEffect(QueueManager.currentIndex, QueueManager.currentTrack) {
@@ -440,7 +544,9 @@ fun AppleMusicRoot(controller: MediaController) {
                 }
             }
             override fun onPositionDiscontinuity(oldPosition: Player.PositionInfo, newPosition: Player.PositionInfo, reason: Int) {
-                positionState.longValue = newPosition.positionMs.coerceAtLeast(0L)
+                if (SystemClock.elapsedRealtime() >= seekLockUntilMs) {
+                    positionState.longValue = newPosition.positionMs.coerceAtLeast(0L)
+                }
                 totalDuration = controller.duration.coerceAtLeast(0L)
                 if (TogetherSessionManager.activeSession.value?.isHost == true) {
                     QueueManager.currentTrack?.let { trk ->
@@ -449,6 +555,7 @@ fun AppleMusicRoot(controller: MediaController) {
                 }
             }
             override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
+                activeMediaItemId = mediaItem?.mediaId
                 val metadata = mediaItem?.mediaMetadata
                 val qTrack = QueueManager.currentTrack
                 val metaTitle = metadata?.title?.toString()?.takeIf { it.isNotBlank() }
@@ -459,9 +566,11 @@ fun AppleMusicRoot(controller: MediaController) {
                 if (metaArtist != null) currentTrackArtist = metaArtist else if (qTrack != null && qTrack.artist.isNotBlank()) currentTrackArtist = qTrack.artist
                 if (metaArtwork != null) currentArtworkUri = metaArtwork else if (qTrack != null && qTrack.thumbnailUrl.isNotBlank()) currentArtworkUri = qTrack.thumbnailUrl
 
-                    qTrack?.let(TasteProfileManager::recordTrackStarted)
-                    totalDuration = controller.duration.coerceAtLeast(0L)
+                qTrack?.let(TasteProfileManager::recordTrackStarted)
+                totalDuration = controller.duration.coerceAtLeast(0L)
+                if (SystemClock.elapsedRealtime() >= seekLockUntilMs) {
                     positionState.longValue = controller.currentPosition.coerceAtLeast(0L)
+                }
             }
             override fun onPlaybackStateChanged(state: Int) {
                 if (state == Player.STATE_READY) {
@@ -483,28 +592,32 @@ fun AppleMusicRoot(controller: MediaController) {
         if (isPlaying) {
             if (isPlayerExpanded) {
                 while (isPlaying && isPlayerExpanded) {
-                    withFrameMillis {
+                    if (SystemClock.elapsedRealtime() >= seekLockUntilMs) {
                         positionState.longValue = controller.currentPosition.coerceAtLeast(0L)
-                        val latestDur = controller.duration.coerceAtLeast(0L)
-                        if (latestDur != totalDuration) totalDuration = latestDur
                     }
+                    val latestDur = controller.duration.coerceAtLeast(0L)
+                    if (latestDur != totalDuration) totalDuration = latestDur
+                    delay(50L)
                 }
             } else {
                 while (isPlaying && !isPlayerExpanded) {
-                    positionState.longValue = controller.currentPosition.coerceAtLeast(0L)
+                    if (SystemClock.elapsedRealtime() >= seekLockUntilMs) {
+                        positionState.longValue = controller.currentPosition.coerceAtLeast(0L)
+                    }
                     val latestDur = controller.duration.coerceAtLeast(0L)
                     if (latestDur != totalDuration) totalDuration = latestDur
                     delay(500L)
                 }
             }
         } else {
-            positionState.longValue = controller.currentPosition.coerceAtLeast(0L)
+            if (android.os.SystemClock.elapsedRealtime() >= seekLockUntilMs) {
+                positionState.longValue = controller.currentPosition.coerceAtLeast(0L)
+            }
             val latestDur = controller.duration.coerceAtLeast(0L)
             if (latestDur != totalDuration) totalDuration = latestDur
         }
     }
 
-    val activeMediaItemId = controller.currentMediaItem?.mediaId
     val activePlayingTrack = remember(activeMediaItemId, QueueManager.currentIndex, QueueManager.currentTrack, currentTrackTitle, currentTrackArtist, currentArtworkUri) {
         val qTrack = QueueManager.currentTrack
         val baseTrack = qTrack
@@ -584,9 +697,17 @@ fun AppleMusicRoot(controller: MediaController) {
     val fold = remember { FoldState() }
     val foldConnection = rememberFoldConnection(fold, hasActiveTrack && SettingsManager.isLiquidGlassPlayer)
 
+    LaunchedEffect(hasActiveTrack, currentTab) {
+        if (!hasActiveTrack) {
+            fold.snapTo(0f)
+        } else {
+            fold.animateTo(this, 0f)
+        }
+    }
+
     CompositionLocalProvider(
         LocalAppHazeState provides mainHazeState,
-        LocalAppGlassAccent provides (activePlayingTrack?.let { rememberDominantColors(LocalContext.current, it.thumbnailUrl).accent } ?: Color(0xFFFA2D48))
+        LocalAppGlassAccent provides activeDominantColors.accent
     ) {
         Box(modifier = Modifier.fillMaxSize()) {
             Box(
@@ -595,280 +716,300 @@ fun AppleMusicRoot(controller: MediaController) {
                     .haze(mainHazeState)
                     .nestedScroll(foldConnection)
             ) {
-            // Tab Content Area with Smooth Physics-Based Crossfade + Subtle Slide Transitions
-            val tabList = remember { listOf(Screen.ListenNow, Screen.Explore, Screen.Search, Screen.Library) }
-            val springSpec = spring<Float>(dampingRatio = Spring.DampingRatioNoBouncy, stiffness = Spring.StiffnessLow)
-            val intOffsetSpringSpec = spring<IntOffset>(dampingRatio = Spring.DampingRatioNoBouncy, stiffness = Spring.StiffnessLow)
+                // Prevent descendants inside the .haze(mainHazeState) source from self-sampling it.
+                CompositionLocalProvider(LocalAppHazeState provides null) {
+                    AmbientGlassCanvas(
+                        primaryColor = activeDominantColors.primary,
+                        secondaryColor = activeDominantColors.secondary
+                    )
+                    // Tab Content Area with Smooth Physics-Based Crossfade + Subtle Slide Transitions
+                    val tabList = remember { listOf(Screen.ListenNow, Screen.Explore, Screen.Search, Screen.Library) }
+                    val springSpec = spring<Float>(dampingRatio = Spring.DampingRatioNoBouncy, stiffness = Spring.StiffnessLow)
+                    val intOffsetSpringSpec = spring<IntOffset>(dampingRatio = Spring.DampingRatioNoBouncy, stiffness = Spring.StiffnessLow)
 
-            AnimatedContent(
-                targetState = currentTab,
-                transitionSpec = {
-                    val isForward = tabList.indexOf(targetState) > tabList.indexOf(initialState)
-                    val slideDistance = 140
-                    (fadeIn(animationSpec = springSpec) +
-                            slideInHorizontally(animationSpec = intOffsetSpringSpec) { if (isForward) slideDistance else -slideDistance }) togetherWith
-                            (fadeOut(animationSpec = springSpec) +
-                                    slideOutHorizontally(animationSpec = intOffsetSpringSpec) { if (isForward) -slideDistance else slideDistance })
-                },
-                label = "tab_transition"
-            ) { tab ->
-                when (tab) {
-                    Screen.ListenNow -> {
-                        AppleMusicHomeScreenWrapper(
-                            onTrackSelected = { tracks: List<Track>, selectedIndex: Int ->
-                                QueueManager.setQueue(tracks, selectedIndex)
-                                playTrack(tracks[selectedIndex])
-                            },
-                            onAlbumSelected = { album: Album -> selectedAlbum = album },
-                            onArtistSelected = { artist: Artist -> selectedArtist = artist },
-                            onOpenSettings = { showSettingsScreen = true },
-                            hasUpdateAvailable = (availableUpdateInfo != null),
-                            onOpenUpdate = {
-                                if (availableUpdateInfo != null) {
-                                    showUpdateDialog = true
-                                }
+                    AnimatedContent(
+                        targetState = currentTab,
+                        transitionSpec = {
+                            val isForward = tabList.indexOf(targetState) > tabList.indexOf(initialState)
+                            val slideDistance = 140
+                            (fadeIn(animationSpec = springSpec) +
+                                    slideInHorizontally(animationSpec = intOffsetSpringSpec) { if (isForward) slideDistance else -slideDistance }) togetherWith
+                                    (fadeOut(animationSpec = springSpec) +
+                                            slideOutHorizontally(animationSpec = intOffsetSpringSpec) { if (isForward) -slideDistance else slideDistance })
+                        },
+                        label = "tab_transition"
+                    ) { tab ->
+                        when (tab) {
+                            Screen.ListenNow -> {
+                                AppleMusicHomeScreenWrapper(
+                                    onTrackSelected = { tracks: List<Track>, selectedIndex: Int ->
+                                        QueueManager.setQueue(tracks, selectedIndex)
+                                        tracks.getOrNull(selectedIndex)?.let { playTrack(it) }
+                                    },
+                                    onAlbumSelected = { album: Album -> selectedAlbum = album },
+                                    onArtistSelected = { artist: Artist -> selectedArtist = artist },
+                                    onOpenSettings = { showSettingsScreen = true },
+                                    hasUpdateAvailable = (availableUpdateInfo?.isUpdateAvailable == true),
+                                    onOpenUpdate = {
+                                        if (availableUpdateInfo?.isUpdateAvailable == true) {
+                                            showUpdateDialog = true
+                                        }
+                                    }
+                                )
                             }
-                        )
-                    }
-                    Screen.Explore -> {
-                        ExploreTabScreen(
-                            onTrackSelected = { tracks: List<Track>, selectedIndex: Int ->
-                                QueueManager.setQueue(tracks, selectedIndex)
-                                playTrack(tracks[selectedIndex])
-                            },
-                            onAlbumSelected = { album: Album -> selectedAlbum = album },
-                            foldState = fold,
-                            hasActiveTrack = hasActiveTrack
-                        )
-                    }
-                    Screen.Search -> {
-                        SearchTabScreen(
-                            onTrackSelected = { tracks: List<Track>, selectedIndex: Int ->
-                                QueueManager.setQueue(tracks, selectedIndex)
-                                playTrack(tracks[selectedIndex])
-                            },
-                            onAlbumSelected = { album: Album -> selectedAlbum = album },
-                            onArtistSelected = { artist: Artist -> selectedArtist = artist },
-                            foldState = fold,
-                            hasActiveTrack = hasActiveTrack
-                        )
-                    }
-                    Screen.Recap -> {
-                        RecapScreen(
-                            onDismiss = { currentTab = Screen.ListenNow },
-                            onTrackSelected = { tracks, selectedIndex ->
-                                QueueManager.setQueue(tracks, selectedIndex)
-                                playTrack(tracks[selectedIndex])
+                            Screen.Explore -> {
+                                ExploreTabScreen(
+                                    onTrackSelected = { tracks: List<Track>, selectedIndex: Int ->
+                                        QueueManager.setQueue(tracks, selectedIndex)
+                                        tracks.getOrNull(selectedIndex)?.let { playTrack(it) }
+                                    },
+                                    onAlbumSelected = { album: Album -> selectedAlbum = album },
+                                    foldState = fold,
+                                    hasActiveTrack = hasActiveTrack
+                                )
                             }
-                        )
-                    }
-                    Screen.Together -> {
-                        TogetherTabScreen()
-                    }
-                    Screen.Library -> {
-                        LibraryTabScreen(
-                            onTrackSelected = { tracks: List<Track>, selectedIndex: Int ->
-                                QueueManager.setQueue(tracks, selectedIndex)
-                                playTrack(tracks[selectedIndex])
-                            },
-                            onAlbumSelected = { album: Album ->
-                                selectedAlbum = album
-                            },
-                            onArtistSelected = { artist: Artist ->
-                                selectedArtist = artist
+                            Screen.Search -> {
+                                SearchTabScreen(
+                                    onTrackSelected = { tracks: List<Track>, selectedIndex: Int ->
+                                        QueueManager.setQueue(tracks, selectedIndex)
+                                        tracks.getOrNull(selectedIndex)?.let { playTrack(it) }
+                                    },
+                                    onAlbumSelected = { album: Album -> selectedAlbum = album },
+                                    onArtistSelected = { artist: Artist -> selectedArtist = artist },
+                                    foldState = fold,
+                                    hasActiveTrack = hasActiveTrack
+                                )
                             }
-                        )
+                            Screen.Recap -> {
+                                RecapScreen(
+                                    onDismiss = { currentTab = Screen.ListenNow },
+                                    onTrackSelected = { tracks, selectedIndex ->
+                                        QueueManager.setQueue(tracks, selectedIndex)
+                                        tracks.getOrNull(selectedIndex)?.let { playTrack(it) }
+                                    }
+                                )
+                            }
+                            Screen.Together -> {
+                                TogetherTabScreen()
+                            }
+                            Screen.Library -> {
+                                LibraryTabScreen(
+                                    onTrackSelected = { tracks: List<Track>, selectedIndex: Int ->
+                                        QueueManager.setQueue(tracks, selectedIndex)
+                                        tracks.getOrNull(selectedIndex)?.let { playTrack(it) }
+                                    },
+                                    onAlbumSelected = { album: Album ->
+                                        selectedAlbum = album
+                                    },
+                                    onArtistSelected = { artist: Artist ->
+                                        selectedArtist = artist
+                                    }
+                                )
+                            }
+                        }
+                    }
+
+                    // SpatialFlow Fragment Zoom-In Depth Transitions (fragment_zoom_in.xml)
+                    // Artist Detail Screen Overlay
+                    AnimatedContent(
+                        targetState = selectedArtist,
+                        transitionSpec = {
+                            (scaleIn(initialScale = 0.92f, animationSpec = spring(dampingRatio = Spring.DampingRatioNoBouncy, stiffness = Spring.StiffnessLow)) + fadeIn(animationSpec = tween(280))) togetherWith
+                                    (scaleOut(targetScale = 0.95f, animationSpec = spring(dampingRatio = Spring.DampingRatioNoBouncy, stiffness = Spring.StiffnessLow)) + fadeOut(animationSpec = tween(220)))
+                        },
+                        label = "artist_transition"
+                    ) { artistObj ->
+                        if (artistObj != null) {
+                            Surface(
+                                modifier = Modifier.fillMaxSize(),
+                                color = MaterialTheme.colorScheme.background
+                            ) {
+                                ArtistDetailScreen(
+                                    artist = artistObj,
+                                    onBack = { selectedArtist = null },
+                                    onTrackSelected = { tracks: List<Track>, selectedIndex: Int ->
+                                        QueueManager.setQueue(tracks, selectedIndex)
+                                        tracks.getOrNull(selectedIndex)?.let { playTrack(it) }
+                                    },
+                                    onAlbumSelected = { album: Album ->
+                                        albumParentArtist = artistObj
+                                        selectedAlbum = album
+                                        selectedArtist = null
+                                    },
+                                    onArtistSelected = { newArtist: Artist ->
+                                        selectedArtist = newArtist
+                                    }
+                                )
+                            }
+                        }
+                    }
+
+                    // Album Detail Screen Overlay
+                    AnimatedContent(
+                        targetState = selectedAlbum,
+                        transitionSpec = {
+                            (scaleIn(initialScale = 0.92f, animationSpec = spring(dampingRatio = Spring.DampingRatioNoBouncy, stiffness = Spring.StiffnessLow)) + fadeIn(animationSpec = tween(280))) togetherWith
+                                    (scaleOut(targetScale = 0.95f, animationSpec = spring(dampingRatio = Spring.DampingRatioNoBouncy, stiffness = Spring.StiffnessLow)) + fadeOut(animationSpec = tween(220)))
+                        },
+                        label = "album_transition"
+                    ) { albumObj ->
+                        if (albumObj != null) {
+                            Surface(
+                                modifier = Modifier.fillMaxSize(),
+                                color = MaterialTheme.colorScheme.background
+                            ) {
+                                AlbumDetailScreen(
+                                    album = albumObj,
+                                    onBack = {
+                                        selectedAlbum = null
+                                        if (albumParentArtist != null) {
+                                            selectedArtist = albumParentArtist
+                                            albumParentArtist = null
+                                        }
+                                    },
+                                    onTrackSelected = { tracks: List<Track>, selectedIndex: Int ->
+                                        QueueManager.setQueue(tracks, selectedIndex)
+                                        tracks.getOrNull(selectedIndex)?.let { playTrack(it) }
+                                    }
+                                )
+                            }
+                        }
+                    }
+
+                    // Settings Screen Overlay
+                    AnimatedContent(
+                        targetState = showSettingsScreen,
+                        transitionSpec = {
+                            (scaleIn(initialScale = 0.92f, animationSpec = spring(dampingRatio = Spring.DampingRatioNoBouncy, stiffness = Spring.StiffnessLow)) + fadeIn(animationSpec = tween(280))) togetherWith
+                                    (scaleOut(targetScale = 0.95f, animationSpec = spring(dampingRatio = Spring.DampingRatioNoBouncy, stiffness = Spring.StiffnessLow)) + fadeOut(animationSpec = tween(220)))
+                        },
+                        label = "settings_transition"
+                    ) { isVisible ->
+                        if (isVisible) {
+                            Surface(
+                                modifier = Modifier.fillMaxSize(),
+                                color = MaterialTheme.colorScheme.background
+                            ) {
+                                SettingsScreen(
+                                    onBack = { showSettingsScreen = false }
+                                )
+                            }
+                        }
                     }
                 }
             }
 
-            // SpatialFlow Fragment Zoom-In Depth Transitions (fragment_zoom_in.xml)
-            // Artist Detail Screen Overlay
-            AnimatedContent(
-                targetState = selectedArtist,
-                transitionSpec = {
-                    (scaleIn(initialScale = 0.92f, animationSpec = spring(dampingRatio = Spring.DampingRatioNoBouncy, stiffness = Spring.StiffnessLow)) + fadeIn(animationSpec = tween(280))) togetherWith
-                            (scaleOut(targetScale = 0.95f, animationSpec = spring(dampingRatio = Spring.DampingRatioNoBouncy, stiffness = Spring.StiffnessLow)) + fadeOut(animationSpec = tween(220)))
-                },
-                label = "artist_transition"
-            ) { artistObj ->
-                if (artistObj != null) {
-                    Surface(
-                        modifier = Modifier.fillMaxSize(),
-                        color = MaterialTheme.colorScheme.background
-                    ) {
-                        ArtistDetailScreen(
-                            artist = artistObj,
-                            onBack = { selectedArtist = null },
-                            onTrackSelected = { tracks: List<Track>, selectedIndex: Int ->
-                                QueueManager.setQueue(tracks, selectedIndex)
-                                playTrack(tracks[selectedIndex])
-                            },
-                            onAlbumSelected = { album: Album ->
-                                albumParentArtist = artistObj
-                                selectedAlbum = album
-                                selectedArtist = null
-                            },
-                            onArtistSelected = { newArtist: Artist ->
-                                selectedArtist = newArtist
+            // Floating Glass Tab Bar: folds into a compact Home/Search capsule on scroll,
+            // and follows the player sheet drag (slides down + fades) instead of running on a timer.
+            val barHidePx = with(LocalDensity.current) { 120.dp.toPx() }
+
+            AnimatedVisibility(
+                visible = !showSettingsScreen,
+                enter = fadeIn(tween(250)),
+                exit = fadeOut(tween(200)),
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .navigationBarsPadding()
+                    .padding(horizontal = TabBarHorizontalInset, vertical = TabBarVerticalInset)
+                    .graphicsLayer {
+                        val p = playerSheetState.progress.value
+                        translationY = p * barHidePx
+                        alpha = 1f - p
+                    }
+            ) {
+                FoldingTabBar(
+                    tabs = navTabs,
+                    selectedId = when (currentTab) {
+                        Screen.ListenNow -> "ListenNow"
+                        Screen.Explore -> "Explore"
+                        Screen.Search -> "Search"
+                        Screen.Library -> "Library"
+                        else -> "ListenNow"
+                    },
+                    haze = mainHazeState,
+                    accent = Color(0xFFFA233B),
+                    fold = { fold.fraction },
+                    onUnfold = { fold.animateTo(coroutineScope, 0f) },
+                    glassEnabled = SettingsManager.isLiquidGlassPlayer,
+                    onSelect = { navTab ->
+                        val screen = when (navTab.id) {
+                            "ListenNow" -> Screen.ListenNow
+                            "Explore" -> Screen.Explore
+                            "Search" -> Screen.Search
+                            "Library" -> Screen.Library
+                            else -> Screen.ListenNow
+                        }
+                        currentTab = screen
+                        selectedAlbum = null
+                        selectedArtist = null
+                    }
+                )
+            }
+
+            // Single-Progress GPU Shared Artwork Expandable Player Sheet
+            if (hasActiveTrack && !showSettingsScreen) {
+                ExpandablePlayer(
+                    state = playerSheetState,
+                    track = activePlayingTrack,
+                    isPlaying = isPlaying,
+                    isBuffering = isResolvingStream,
+                    currentPositionMs = 0L,
+                    positionProvider = positionProvider,
+                    durationMs = totalDuration,
+                    onPlayPause = { if (isPlaying) controller.pause() else controller.play() },
+                    onNext = { val next = QueueManager.moveToNext(); if (next != null) playTrack(next) },
+                    onPrevious = {
+                        if (controller.currentPosition > 3_000L) {
+                            controller.seekTo(0L)
+                            positionState.longValue = 0L
+                        } else {
+                            val prev = QueueManager.moveToPrevious()
+                            if (prev != null) playTrack(prev) else {
+                                controller.seekTo(0L)
+                                positionState.longValue = 0L
                             }
-                        )
-                    }
-                }
+                        }
+                    },
+                    onSeekTo = onSeekTo,
+                    onTrackSelected = { track -> playTrack(track) },
+                    onArtistSelected = { artist ->
+                        coroutineScope.launch { playerSheetState.collapse() }
+                        selectedArtist = artist
+                    },
+                    onHomeClick = {
+                        coroutineScope.launch { playerSheetState.collapse() }
+                        currentTab = Screen.ListenNow
+                        selectedAlbum = null
+                        selectedArtist = null
+                    },
+                    onSearchClick = {
+                        coroutineScope.launch { playerSheetState.collapse() }
+                        currentTab = Screen.Search
+                        selectedAlbum = null
+                        selectedArtist = null
+                    },
+                    onOpenEqualizer = { showEqualizerSheet = true },
+                    bottomBarHeight = TabBarContainerHeight,
+                    haze = mainHazeState,
+                    foldState = fold
+                )
             }
 
-            // Album Detail Screen Overlay
-            AnimatedContent(
-                targetState = selectedAlbum,
-                transitionSpec = {
-                    (scaleIn(initialScale = 0.92f, animationSpec = spring(dampingRatio = Spring.DampingRatioNoBouncy, stiffness = Spring.StiffnessLow)) + fadeIn(animationSpec = tween(280))) togetherWith
-                            (scaleOut(targetScale = 0.95f, animationSpec = spring(dampingRatio = Spring.DampingRatioNoBouncy, stiffness = Spring.StiffnessLow)) + fadeOut(animationSpec = tween(220)))
-                },
-                label = "album_transition"
-            ) { albumObj ->
-                if (albumObj != null) {
-                    Surface(
-                        modifier = Modifier.fillMaxSize(),
-                        color = MaterialTheme.colorScheme.background
-                    ) {
-                        AlbumDetailScreen(
-                            album = albumObj,
-                            onBack = {
-                                selectedAlbum = null
-                                if (albumParentArtist != null) {
-                                    selectedArtist = albumParentArtist
-                                    albumParentArtist = null
-                                }
-                            },
-                            onTrackSelected = { tracks: List<Track>, selectedIndex: Int ->
-                                QueueManager.setQueue(tracks, selectedIndex)
-                                playTrack(tracks[selectedIndex])
-                            }
-                        )
-                    }
-                }
+            if (showEqualizerSheet) {
+                EqBottomSheet(
+                    onDismiss = { showEqualizerSheet = false },
+                    recentTracks = RecentlyPlayedManager.recentlyPlayedTracks
+                )
             }
 
-            // Settings Screen Overlay
-            AnimatedContent(
-                targetState = showSettingsScreen,
-                transitionSpec = {
-                    (scaleIn(initialScale = 0.92f, animationSpec = spring(dampingRatio = Spring.DampingRatioNoBouncy, stiffness = Spring.StiffnessLow)) + fadeIn(animationSpec = tween(280))) togetherWith
-                            (scaleOut(targetScale = 0.95f, animationSpec = spring(dampingRatio = Spring.DampingRatioNoBouncy, stiffness = Spring.StiffnessLow)) + fadeOut(animationSpec = tween(220)))
-                },
-                label = "settings_transition"
-            ) { isVisible ->
-                if (isVisible) {
-                    Surface(
-                        modifier = Modifier.fillMaxSize(),
-                        color = MaterialTheme.colorScheme.background
-                    ) {
-                        SettingsScreen(
-                            onBack = { showSettingsScreen = false }
-                        )
-                    }
-                }
+            if (showUpdateDialog && availableUpdateInfo != null) {
+                AppUpdateDialog(
+                    updateInfo = availableUpdateInfo!!,
+                    onDismiss = { showUpdateDialog = false }
+                )
             }
-        }
-
-        // Floating Glass Tab Bar: folds into a compact Home/Search capsule on scroll,
-        // and follows the player sheet drag (slides down + fades) instead of running on a timer.
-        val barHidePx = with(LocalDensity.current) { 120.dp.toPx() }
-
-        AnimatedVisibility(
-            visible = !showSettingsScreen,
-            enter = fadeIn(tween(250)),
-            exit = fadeOut(tween(200)),
-            modifier = Modifier
-                .align(Alignment.BottomCenter)
-                .navigationBarsPadding()
-                .padding(horizontal = TabBarHorizontalInset, vertical = TabBarVerticalInset)
-                .graphicsLayer {
-                    val p = playerSheetState.progress.value
-                    translationY = p * barHidePx
-                    alpha = 1f - p
-                }
-        ) {
-            FoldingTabBar(
-                tabs = navTabs,
-                selectedId = when (currentTab) {
-                    Screen.ListenNow -> "ListenNow"
-                    Screen.Explore -> "Explore"
-                    Screen.Search -> "Search"
-                    Screen.Library -> "Library"
-                    else -> "ListenNow"
-                },
-                haze = mainHazeState,
-                accent = Color(0xFFFA233B),
-                fold = { fold.fraction },
-                onUnfold = { fold.animateTo(coroutineScope, 0f) },
-                glassEnabled = SettingsManager.isLiquidGlassPlayer,
-                onSelect = { navTab ->
-                    val screen = when (navTab.id) {
-                        "ListenNow" -> Screen.ListenNow
-                        "Explore" -> Screen.Explore
-                        "Search" -> Screen.Search
-                        "Library" -> Screen.Library
-                        else -> Screen.ListenNow
-                    }
-                    currentTab = screen
-                    selectedAlbum = null
-                    selectedArtist = null
-                }
-            )
-        }
-
-        // Single-Progress GPU Shared Artwork Expandable Player Sheet
-        val hasActiveTrack = activePlayingTrack != null || QueueManager.currentTrack != null || currentTrackTitle.isNotBlank() || isResolvingStream
-        if (hasActiveTrack) {
-            ExpandablePlayer(
-                state = playerSheetState,
-                track = activePlayingTrack,
-                isPlaying = isPlaying,
-                isBuffering = isResolvingStream,
-                currentPositionMs = 0L,
-                positionProvider = positionProvider,
-                durationMs = totalDuration,
-                onPlayPause = { if (isPlaying) controller.pause() else controller.play() },
-                onNext = { val next = QueueManager.moveToNext(); if (next != null) playTrack(next) },
-                onPrevious = { val prev = QueueManager.moveToPrevious(); if (prev != null) playTrack(prev) },
-                onSeekTo = { pos -> controller.seekTo(pos); positionState.longValue = pos },
-                onTrackSelected = { track -> playTrack(track) },
-                onArtistSelected = { artist -> selectedArtist = artist },
-                onHomeClick = {
-                    coroutineScope.launch { playerSheetState.collapse() }
-                    currentTab = Screen.ListenNow
-                    selectedAlbum = null
-                    selectedArtist = null
-                },
-                onSearchClick = {
-                    coroutineScope.launch { playerSheetState.collapse() }
-                    currentTab = Screen.Search
-                    selectedAlbum = null
-                    selectedArtist = null
-                },
-                onOpenEqualizer = { showEqualizerSheet = true },
-                bottomBarHeight = TabBarContainerHeight,
-                haze = mainHazeState,
-                foldState = fold
-            )
-        }
-
-        if (showEqualizerSheet) {
-            EqBottomSheet(
-                onDismiss = { showEqualizerSheet = false },
-                recentTracks = RecentlyPlayedManager.recentlyPlayedTracks
-            )
-        }
-
-        if (showUpdateDialog && availableUpdateInfo != null) {
-            AppUpdateDialog(
-                updateInfo = availableUpdateInfo!!,
-                onDismiss = { showUpdateDialog = false }
-            )
         }
     }
-}
 }
 
 private fun getLocalTrackFile(context: Context, track: Track): File? {

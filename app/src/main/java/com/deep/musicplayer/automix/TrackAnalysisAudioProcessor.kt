@@ -37,7 +37,7 @@ class TrackAnalysisAudioProcessor(
             1,
             0L,
             TimeUnit.MILLISECONDS,
-            ArrayBlockingQueue(8),
+            ArrayBlockingQueue(32),
             { runnable -> Thread(runnable, "Lyra-AudioAnalysis").apply { isDaemon = true } },
             ThreadPoolExecutor.DiscardOldestPolicy()
         )
@@ -163,6 +163,7 @@ internal class PcmTrackAnalyzer(
     private var lastPublishedSecond = 0
     private var fftWriteIndex = 0
     private var fftSinceWindow = 0
+    private var fftFilled = false
     private var fftSampleRate = 0
     private var downsampleAccum = 0.0
     private var downsampleCount = 0
@@ -181,6 +182,7 @@ internal class PcmTrackAnalyzer(
         lastPublishedSecond = 0
         fftWriteIndex = 0
         fftSinceWindow = 0
+        fftFilled = false
         fftSampleRate = 0
         downsampleAccum = 0.0
         downsampleCount = 0
@@ -237,8 +239,9 @@ internal class PcmTrackAnalyzer(
                 downsampleAccum = 0.0
                 downsampleCount = 0
                 fftWriteIndex = (fftWriteIndex + 1) % FFT_SIZE
+                if (fftWriteIndex == 0) fftFilled = true
                 fftSinceWindow++
-                if (fftWriteIndex == 0 && fftSinceWindow >= FFT_HOP) {
+                if (fftFilled && fftSinceWindow >= FFT_HOP) {
                     accumulateChroma(sampleRate / downsampleFactor)
                     fftSinceWindow = 0
                 }

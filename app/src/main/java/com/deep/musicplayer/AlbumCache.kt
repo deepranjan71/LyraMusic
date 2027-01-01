@@ -1,25 +1,25 @@
 package com.deep.musicplayer
 
+import androidx.annotation.Keep
 import java.util.concurrent.ConcurrentHashMap
 
 /**
  * In-memory track cache for Albums & Playlists.
  * Prevents re-fetching tracklists when the user re-opens an album or navigates back.
  */
+@Keep
 object AlbumCache {
-    private val cache = ConcurrentHashMap<String, List<Track>>()
+    private val map: ConcurrentHashMap<String, List<Track>> = ConcurrentHashMap<String, List<Track>>()
 
-    fun getTracks(albumId: String): List<Track>? {
-        return cache[albumId]
-    }
+    fun getTracks(albumId: String): List<Track>? = map[albumId]
 
-    fun putTracks(albumId: String, tracks: List<Track>) {
-        if (albumId.isNotBlank() && tracks.isNotEmpty()) {
-            cache[albumId] = tracks
+    fun putTracks(albumId: String, tracks: List<Track>): Unit {
+        if (albumId.isNotEmpty() && tracks.size > 0) {
+            map[albumId] = tracks
         }
     }
 
-    fun clear() {
-        cache.clear()
+    fun clear(): Unit {
+        map.clear()
     }
 }

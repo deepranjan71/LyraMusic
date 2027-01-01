@@ -12,6 +12,7 @@ import androidx.compose.runtime.setValue
 import androidx.media3.common.util.UnstableApi
 import com.deep.musicplayer.ui.components.BackgroundEffect
 import com.deep.musicplayer.ui.player.PlayerStyle
+import com.deep.musicplayer.ui.player.VideoScaleMode
 
 enum class LyricDisplayMode {
     GLOW,    // Syllable/word-by-word glowing illumination
@@ -56,9 +57,11 @@ object SettingsManager {
     private const val KEY_PREFER_YTMUSIC_STUDIO_AUDIO = "prefer_ytmusic_studio_audio"
     private const val KEY_MUSIC_VIDEO = "music_video_enabled"
     private const val KEY_VIDEO_MAX_HEIGHT = "music_video_max_height"
+    private const val KEY_AUTO_VIDEO_MODE = "auto_video_mode_enabled"
 
     var musicVideoEnabled by mutableStateOf(true)
     var musicVideoMaxHeight by mutableIntStateOf(720)
+    var isAutoVideoModeEnabled by mutableStateOf(true)
 
     fun updateMusicVideoEnabled(enabled: Boolean) {
         musicVideoEnabled = enabled
@@ -68,6 +71,11 @@ object SettingsManager {
     fun updateMusicVideoMaxHeight(height: Int) {
         musicVideoMaxHeight = height
         if (::prefs.isInitialized) prefs.edit().putInt(KEY_VIDEO_MAX_HEIGHT, height).apply()
+    }
+
+    fun toggleAutoVideoMode(enabled: Boolean) {
+        isAutoVideoModeEnabled = enabled
+        if (::prefs.isInitialized) prefs.edit().putBoolean(KEY_AUTO_VIDEO_MODE, enabled).apply()
     }
 
     private lateinit var prefs: SharedPreferences
@@ -119,6 +127,27 @@ object SettingsManager {
     var isVizualizerEnabled by mutableStateOf(false)
     var isDynamicColorSurfaces by mutableStateOf(true)
     var isImmersivePlayerArtwork by mutableStateOf(false)
+    var isVideoModeEnabled by mutableStateOf(false)
+        private set
+    var preferredVideoQualityHeight by mutableIntStateOf(0)
+        private set
+    var portraitVideoScaleMode by mutableStateOf(VideoScaleMode.FIT)
+        private set
+    var landscapeVideoScaleMode by mutableStateOf(VideoScaleMode.FIT)
+        private set
+
+    var crossfadeSeconds by mutableFloatStateOf(0f)
+        private set
+    var automixBestPartEnabled by mutableStateOf(false)
+        private set
+    var loudnessNormEnabled by mutableStateOf(false)
+        private set
+    var targetLoudnessBoostDb by mutableFloatStateOf(3.0f)
+        private set
+    var skipSilenceEnabled by mutableStateOf(false)
+        private set
+    var streamCacheLimitMb by mutableIntStateOf(1024)
+        private set
     var isLiquidGlassPlayer by mutableStateOf(false)
     var sleepTimerMinutes by mutableIntStateOf(0)
     var handoffFraction by mutableFloatStateOf(0.88f)
@@ -184,6 +213,20 @@ object SettingsManager {
         isVizualizerEnabled = prefs.getBoolean(KEY_VIZUALIZER_ENABLED, false)
         isDynamicColorSurfaces = prefs.getBoolean(KEY_DYNAMIC_COLOR_SURFACES, true)
         isImmersivePlayerArtwork = prefs.getBoolean(KEY_IMMERSIVE_PLAYER_ARTWORK, false)
+        isVideoModeEnabled = prefs.getBoolean("player_video_mode_enabled", false)
+        preferredVideoQualityHeight = prefs.getInt("preferred_video_quality_height", 0)
+        portraitVideoScaleMode = prefs.getString("portrait_video_scale_mode", null)
+            ?.let { runCatching { VideoScaleMode.valueOf(it) }.getOrNull() }
+            ?: VideoScaleMode.FIT
+        landscapeVideoScaleMode = prefs.getString("landscape_video_scale_mode", null)
+            ?.let { runCatching { VideoScaleMode.valueOf(it) }.getOrNull() }
+            ?: VideoScaleMode.FIT
+        crossfadeSeconds = prefs.getFloat("dsp_crossfade_sec", 0f)
+        automixBestPartEnabled = prefs.getBoolean("dsp_automix_best_part", false)
+        loudnessNormEnabled = prefs.getBoolean("dsp_loudness_norm", false)
+        targetLoudnessBoostDb = prefs.getFloat("dsp_loudness_boost_db", 3.0f)
+        skipSilenceEnabled = prefs.getBoolean("dsp_skip_silence", false)
+        streamCacheLimitMb = prefs.getInt("cache_limit_mb", 1024)
         isLiquidGlassPlayer = prefs.getBoolean(KEY_LIQUID_GLASS_PLAYER, false)
         sleepTimerMinutes = prefs.getInt(KEY_SLEEP_TIMER_MINUTES, 0).coerceIn(0, 120)
         handoffFraction = prefs.getFloat(KEY_HANDOFF_FRACTION, 0.88f).coerceIn(0.5f, 1.0f)
@@ -199,6 +242,7 @@ object SettingsManager {
         isPreferYtMusicStudioAudio = prefs.getBoolean(KEY_PREFER_YTMUSIC_STUDIO_AUDIO, true)
         musicVideoEnabled = prefs.getBoolean(KEY_MUSIC_VIDEO, true)
         musicVideoMaxHeight = prefs.getInt(KEY_VIDEO_MAX_HEIGHT, 720)
+        isAutoVideoModeEnabled = prefs.getBoolean(KEY_AUTO_VIDEO_MODE, true)
 
         val styleStr = prefs.getString(KEY_PLAYER_STYLE, PlayerStyle.V8.name) ?: PlayerStyle.V8.name
         playerStyle = runCatching { PlayerStyle.valueOf(styleStr) }.getOrDefault(PlayerStyle.V8)
@@ -232,8 +276,10 @@ object SettingsManager {
     @OptIn(UnstableApi::class)
     fun toggleSkipSilence(enabled: Boolean) {
         skipSilence = enabled
+        skipSilenceEnabled = enabled
         if (::prefs.isInitialized) {
-            prefs.edit().putBoolean(KEY_SKIP_SILENCE, enabled).apply()
+            prefs.edit().putBoolean(KEY_SKIP_SILENCE, enabled)
+                .putBoolean("dsp_skip_silence", enabled).apply()
         }
         PlaybackService.refreshSkipSilence()
     }
@@ -329,6 +375,77 @@ object SettingsManager {
         isImmersivePlayerArtwork = enabled
         if (::prefs.isInitialized) {
             prefs.edit().putBoolean(KEY_IMMERSIVE_PLAYER_ARTWORK, enabled).apply()
+        }
+    }
+
+    fun toggleVideoMode(enabled: Boolean) {
+        isVideoModeEnabled = enabled
+        if (::prefs.isInitialized) {
+            prefs.edit().putBoolean("player_video_mode_enabled", enabled).apply()
+        }
+    }
+
+    @JvmName("updateCrossfadeSec")
+    fun setCrossfadeSeconds(seconds: Float) {
+        crossfadeSeconds = seconds.coerceIn(0f, 12f)
+        if (::prefs.isInitialized) prefs.edit().putFloat("dsp_crossfade_sec", crossfadeSeconds).apply()
+    }
+
+    @JvmName("updateAutomixBestPart")
+    fun toggleAutomixBestPart(enabled: Boolean) {
+        automixBestPartEnabled = enabled
+        if (::prefs.isInitialized) prefs.edit().putBoolean("dsp_automix_best_part", enabled).apply()
+    }
+
+    @JvmName("updateLoudnessNorm")
+    fun toggleLoudnessNorm(enabled: Boolean) {
+        loudnessNormEnabled = enabled
+        if (::prefs.isInitialized) prefs.edit().putBoolean("dsp_loudness_norm", enabled).apply()
+    }
+
+    @JvmName("updateTargetLoudnessBoostDb")
+    fun setTargetLoudnessBoostDb(db: Float) {
+        targetLoudnessBoostDb = db.coerceIn(0f, 8f)
+        if (::prefs.isInitialized) prefs.edit().putFloat("dsp_loudness_boost_db", targetLoudnessBoostDb).apply()
+    }
+
+    @JvmName("updatePlaybackSpeedVal")
+    fun setPlaybackSpeed(speed: Float) {
+        playbackSpeed = speed.coerceIn(0.5f, 2.0f)
+        if (::prefs.isInitialized) prefs.edit().putFloat("dsp_playback_speed", playbackSpeed).apply()
+    }
+
+    @JvmName("updatePlaybackPitchVal")
+    fun setPlaybackPitch(pitch: Float) {
+        playbackPitch = pitch.coerceIn(0.5f, 2.0f)
+        if (::prefs.isInitialized) prefs.edit().putFloat("dsp_playback_pitch", playbackPitch).apply()
+    }
+
+    fun resetSpeedAndPitch() {
+        setPlaybackSpeed(1.0f)
+        setPlaybackPitch(1.0f)
+    }
+
+    @JvmName("updateStreamCacheLimitMbVal")
+    fun setStreamCacheLimitMb(limitMb: Int) {
+        streamCacheLimitMb = limitMb.coerceIn(256, 8192)
+        if (::prefs.isInitialized) prefs.edit().putInt("cache_limit_mb", streamCacheLimitMb).apply()
+    }
+
+    fun updatePreferredVideoQualityHeight(height: Int) {
+        preferredVideoQualityHeight = height.coerceAtLeast(0)
+        if (::prefs.isInitialized) {
+            prefs.edit().putInt("preferred_video_quality_height", preferredVideoQualityHeight).apply()
+        }
+    }
+
+    fun setVideoScaleMode(isLandscape: Boolean, mode: VideoScaleMode) {
+        if (isLandscape) {
+            landscapeVideoScaleMode = mode
+            if (::prefs.isInitialized) prefs.edit().putString("landscape_video_scale_mode", mode.name).apply()
+        } else {
+            portraitVideoScaleMode = mode
+            if (::prefs.isInitialized) prefs.edit().putString("portrait_video_scale_mode", mode.name).apply()
         }
     }
 

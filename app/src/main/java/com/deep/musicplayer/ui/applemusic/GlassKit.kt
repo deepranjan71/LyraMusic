@@ -34,7 +34,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.composed
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
@@ -287,6 +287,40 @@ fun Modifier.liquidGlassSurface(
         .innerShadow(shape, strength = 0.65f)
 }
 
+/**
+ * In-List Glass Card Modifier.
+ * Lightweight specular glass styling (no per-row live backdrop blur shader)
+ * so long scrolling lists stay locked at 120Hz while letting AmbientGlassCanvas shine through.
+ */
+fun Modifier.listGlassCard(
+    cornerRadius: Dp = 20.dp,
+    accentTint: Color = Color.White
+): Modifier {
+    val shape = RoundedCornerShape(cornerRadius)
+    return this
+        .clip(shape)
+        .background(
+            Brush.verticalGradient(
+                colors = listOf(
+                    accentTint.copy(alpha = 0.11f),
+                    accentTint.copy(alpha = 0.04f)
+                )
+            ),
+            shape
+        )
+        .border(
+            width = 0.75.dp,
+            brush = Brush.verticalGradient(
+                colors = listOf(
+                    Color.White.copy(alpha = 0.30f),
+                    Color.White.copy(alpha = 0.06f),
+                    Color.White.copy(alpha = 0.14f)
+                )
+            ),
+            shape = shape
+        )
+}
+
 // ---------- Reusable App-Wide Glass Containers ----------
 
 /** Use for cards on Home, Explore, Library, Settings, Recap, and Together tabs. */
@@ -313,13 +347,14 @@ fun GlassSheetSurface(
     modifier: Modifier = Modifier,
     topCornerRadius: Dp = 28.dp,
     showHandle: Boolean = true,
+    sampleBackdrop: Boolean = false,
     content: @Composable ColumnScope.() -> Unit,
 ) {
     val shape = RoundedCornerShape(topStart = topCornerRadius, topEnd = topCornerRadius)
     Column(
         modifier = modifier
             .fillMaxWidth()
-            .appGlass(shape = shape, tier = GlassTier.SHEET, sampleBackdrop = true)
+            .appGlass(shape = shape, tier = GlassTier.SHEET, sampleBackdrop = sampleBackdrop)
             .navigationBarsPadding(),
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
@@ -346,7 +381,7 @@ fun GlassDialogSurface(
     Surface(
         color = Color.Transparent,
         shape = shape,
-        modifier = modifier.appGlass(shape = shape, tier = GlassTier.DIALOG, sampleBackdrop = true)
+        modifier = modifier.appGlass(shape = shape, tier = GlassTier.DIALOG, sampleBackdrop = false)
     ) {
         Column(modifier = Modifier.padding(20.dp), content = content)
     }
@@ -358,18 +393,21 @@ fun GlassPill(
     selected: Boolean,
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
+    haze: HazeState? = null,
     sampleBackdrop: Boolean = false,
     contentPadding: PaddingValues = PaddingValues(horizontal = 16.dp, vertical = 9.dp),
     content: @Composable RowScope.() -> Unit,
 ) {
     Row(
         modifier = modifier
+            .clip(CircleShape)
+            .bouncyClick(onClick)
             .appGlass(
                 shape = CircleShape,
                 tier = if (selected) GlassTier.ACCENT else GlassTier.SUBTLE,
+                haze = haze,
                 sampleBackdrop = sampleBackdrop
             )
-            .bouncyClick(onClick)
             .padding(contentPadding),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.Center,
@@ -378,42 +416,38 @@ fun GlassPill(
 }
 
 /** Specular top rim light for thick glass surfaces. */
-fun Modifier.glassSpecular(shape: Shape, strength: Float = 1f): Modifier = drawBehind {
+fun Modifier.glassSpecular(shape: Shape, strength: Float = 1f): Modifier = drawWithCache {
     val outline = shape.createOutline(size, layoutDirection, this)
-    drawOutline(
-        outline = outline,
-        brush = Brush.verticalGradient(
-            0.00f to Color.White.copy(alpha = 0.30f * strength),
-            0.14f to Color.Transparent,
-        ),
+    val topFill = Brush.verticalGradient(
+        0.00f to Color.White.copy(alpha = 0.30f * strength),
+        0.14f to Color.Transparent,
     )
-    drawOutline(
-        outline = outline,
-        brush = Brush.verticalGradient(
-            0.14f to Color.Transparent,
-            0.34f to Color.White.copy(alpha = 0.06f * strength),
-        ),
+    val sheenFill = Brush.verticalGradient(
+        0.14f to Color.Transparent,
+        0.34f to Color.White.copy(alpha = 0.06f * strength),
     )
-    drawOutline(
-        outline = outline,
-        brush = Brush.verticalGradient(
-            0.00f to Color.White.copy(alpha = 0.54f * strength),
-            0.30f to Color.Transparent,
-        ),
-        style = Stroke(width = 1.dp.toPx()),
+    val rimBrush = Brush.verticalGradient(
+        0.00f to Color.White.copy(alpha = 0.54f * strength),
+        0.30f to Color.Transparent,
     )
+    val rimStroke = Stroke(width = 1.dp.toPx())
+    onDrawBehind {
+        drawOutline(outline = outline, brush = topFill)
+        drawOutline(outline = outline, brush = sheenFill)
+        drawOutline(outline = outline, brush = rimBrush, style = rimStroke)
+    }
 }
 
 /** Subtle bottom inner shade for glass depth. */
-fun Modifier.innerShadow(shape: Shape, strength: Float = 1f): Modifier = drawBehind {
+fun Modifier.innerShadow(shape: Shape, strength: Float = 1f): Modifier = drawWithCache {
     val outline = shape.createOutline(size, layoutDirection, this)
-    drawOutline(
-        outline = outline,
-        brush = Brush.verticalGradient(
-            0.55f to Color.Transparent,
-            1.00f to Color.Black.copy(alpha = 0.14f * strength),
-        ),
+    val shadeBrush = Brush.verticalGradient(
+        0.55f to Color.Transparent,
+        1.00f to Color.Black.copy(alpha = 0.14f * strength),
     )
+    onDrawBehind {
+        drawOutline(outline = outline, brush = shadeBrush)
+    }
 }
 
 fun Modifier.bouncyClick(onClick: () -> Unit): Modifier = composed {
@@ -463,6 +497,55 @@ fun Color.shade(value: Float, saturation: Float = 1f): Color {
     hsv[1] = (hsv[1] * saturation).coerceIn(0f, 1f)
     hsv[2] = (hsv[2] * value).coerceIn(0f, 1f)
     return Color(AndroidColor.HSVToColor(hsv))
+}
+
+fun Modifier.glossyGlass(
+    hazeState: HazeState?,
+    shape: Shape = CircleShape,
+    tintColor: Color = Color.White.copy(alpha = 0.15f),
+    blurRadius: Dp = 18.dp,
+    glossAlpha: Float = 0.22f
+): Modifier = composed {
+    val base = if (hazeState != null && SettingsManager.isLiquidGlassPlayer && !SettingsManager.isReduceEffectsEnabled) {
+        this
+            .clip(shape)
+            .hazeChild(
+                state = hazeState,
+                shape = shape,
+                style = HazeStyle(
+                    tint = tintColor.copy(alpha = 0.42f),
+                    blurRadius = blurRadius,
+                    noiseFactor = 0.04f
+                )
+            )
+    } else {
+        this
+            .clip(shape)
+            .background(tintColor.copy(alpha = 0.42f), shape)
+    }
+
+    base
+        .background(
+            Brush.verticalGradient(
+                colorStops = arrayOf(
+                    0.00f to Color.White.copy(alpha = glossAlpha),
+                    0.45f to Color.White.copy(alpha = 0.05f),
+                    1.00f to Color.Black.copy(alpha = 0.08f)
+                )
+            ),
+            shape = shape
+        )
+        .border(
+            width = 1.dp,
+            brush = Brush.verticalGradient(
+                colors = listOf(
+                    Color.White.copy(alpha = 0.45f),
+                    Color.White.copy(alpha = 0.12f),
+                    Color.White.copy(alpha = 0.05f)
+                )
+            ),
+            shape = shape
+        )
 }
 
 /** Page background: artwork color dissolving into true #000000 AMOLED black. */

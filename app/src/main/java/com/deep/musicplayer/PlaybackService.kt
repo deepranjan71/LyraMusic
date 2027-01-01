@@ -471,6 +471,63 @@ class PlaybackService : MediaLibraryService() {
             if (playTrackJob?.isActive == true) return
             super.prepare()
         }
+
+        private fun hasQueueNext(): Boolean =
+            QueueManager.repeatMode != 0 || QueueManager.currentIndex < QueueManager.currentQueue.lastIndex
+
+        private fun hasQueuePrevious(): Boolean =
+            QueueManager.repeatMode != 0 || QueueManager.currentIndex > 0 || currentPosition > 3_000L
+
+        override fun hasNextMediaItem(): Boolean = hasQueueNext() || super.hasNextMediaItem()
+
+        override fun hasPreviousMediaItem(): Boolean = hasQueuePrevious() || super.hasPreviousMediaItem()
+
+        override fun isCommandAvailable(command: Int): Boolean = when (command) {
+            COMMAND_SEEK_TO_NEXT,
+            COMMAND_SEEK_TO_NEXT_MEDIA_ITEM -> hasQueueNext()
+            COMMAND_SEEK_TO_PREVIOUS,
+            COMMAND_SEEK_TO_PREVIOUS_MEDIA_ITEM -> hasQueuePrevious()
+            else -> super.isCommandAvailable(command)
+        }
+
+        override fun getAvailableCommands(): Player.Commands {
+            val base = super.getAvailableCommands().buildUpon()
+            if (hasQueueNext()) {
+                base.add(COMMAND_SEEK_TO_NEXT).add(COMMAND_SEEK_TO_NEXT_MEDIA_ITEM)
+            }
+            if (hasQueuePrevious()) {
+                base.add(COMMAND_SEEK_TO_PREVIOUS).add(COMMAND_SEEK_TO_PREVIOUS_MEDIA_ITEM)
+            }
+            return base.build()
+        }
+
+        override fun seekTo(positionMs: Long) {
+            if (crossfadeController?.isTransitioning == true) {
+                cancelCrossfade()
+                idleDeck?.stop()
+            }
+            super.seekTo(positionMs)
+        }
+
+        override fun seekTo(mediaItemIndex: Int, positionMs: Long) {
+            if (crossfadeController?.isTransitioning == true) {
+                cancelCrossfade()
+                idleDeck?.stop()
+            }
+            super.seekTo(mediaItemIndex, positionMs)
+        }
+
+        override fun seekToNext() {
+            cancelCrossfade()
+            idleDeck?.stop()
+            QueueManager.moveToNext()?.let { playTrackFromService(it, forceImmediate = !SettingsManager.isAutomixEnabled) }
+        }
+
+        override fun seekToPrevious() {
+            cancelCrossfade()
+            idleDeck?.stop()
+            QueueManager.moveToPrevious()?.let { playTrackFromService(it, forceImmediate = !SettingsManager.isAutomixEnabled) }
+        }
     }
 
     private fun newLoadControl(): DefaultLoadControl {
@@ -518,7 +575,7 @@ class PlaybackService : MediaLibraryService() {
 
         analysisProcessors[deck] = analysisProcessor
         TransitionFilters.register(deck, filterProcessor)
-        deck.setSeekParameters(SeekParameters.EXACT)
+        deck.setSeekParameters(SeekParameters.CLOSEST_SYNC)
         deck.addListener(deckListener(deck))
         return deck
     }
@@ -641,6 +698,7 @@ class PlaybackService : MediaLibraryService() {
         override fun onAudioSessionIdChanged(audioSessionId: Int) {
             if (audioSessionId != C.AUDIO_SESSION_ID_UNSET) {
                 EqualizerManager.attachToAudioSession(audioSessionId)
+                EqStudioDsp.attachToSession(audioSessionId)
             }
         }
 
@@ -651,6 +709,7 @@ class PlaybackService : MediaLibraryService() {
             MusicAppWidgetProvider.currentPositionMs = deck.currentPosition
             MusicAppWidgetProvider.totalDurationMs = deck.duration.coerceAtLeast(0L)
             MusicAppWidgetProvider.updateAllWidgets(this@PlaybackService)
+            updateCustomLayout()
         }
 
         override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
@@ -662,6 +721,7 @@ class PlaybackService : MediaLibraryService() {
             if (playWhenReady) {
                 val sessionId = deck.audioSessionId
                 EqualizerManager.attachToAudioSession(if (sessionId != C.AUDIO_SESSION_ID_UNSET) sessionId else 0)
+                EqStudioDsp.attachToSession(sessionId)
             }
         }
 
@@ -681,6 +741,10 @@ class PlaybackService : MediaLibraryService() {
         ) {
             if (deck !== exoPlayer) return
             if (reason == Player.DISCONTINUITY_REASON_SEEK) {
+                if (newPosition.positionMs == 0L && oldPosition.positionMs > 2_000L) {
+                    // Guard against spurious reset-to-zero callbacks during range refreshes
+                    return
+                }
                 QueueManager.currentTrack?.let { track ->
                     analysisProcessors[deck]?.setTrack(
                         track.id,
@@ -701,6 +765,7 @@ class PlaybackService : MediaLibraryService() {
         // below (automix, crossfade handoff, skip silence) are loaded before first use.
         SettingsManager.init(applicationContext)
         EqualizerManager.init(this)
+        EqStudioDsp.init(this)
         AnalysisCache.init(this)
 
         media3AudioAttributes = Media3AudioAttributes.Builder()
@@ -721,9 +786,14 @@ class PlaybackService : MediaLibraryService() {
         }
 
         val httpDataSourceFactory = DefaultHttpDataSource.Factory()
-            .setUserAgent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36")
+            .setUserAgent("com.google.android.apps.youtube.vr.oculus/1.61.48 (Linux; U; Android 12L; Quest 3)")
+            .setAllowCrossProtocolRedirects(true)
+            .setConnectTimeoutMs(8_000)
+            .setReadTimeoutMs(8_000)
 
         val upstreamDataSourceFactory = DefaultDataSource.Factory(this, httpDataSourceFactory)
+
+        val streamHeadersMap = ConcurrentHashMap<String, Map<String, String>>()
 
         val resolvingDataSourceFactory = ResolvingDataSource.Factory(
             upstreamDataSourceFactory,
@@ -752,6 +822,7 @@ class PlaybackService : MediaLibraryService() {
                             }
                         }
                         if (resolvedStream != null && resolvedStream.url.isNotBlank()) {
+                            streamHeadersMap[resolvedStream.url] = resolvedStream.headers
                             return dataSpec.buildUpon()
                                 .setUri(Uri.parse(resolvedStream.url))
                                 .setHttpRequestHeaders(dataSpec.httpRequestHeaders + resolvedStream.headers)
@@ -768,6 +839,12 @@ class PlaybackService : MediaLibraryService() {
                             }
                             throw IOException("Unable to resolve stream URL for video $videoId (offline or stream unavailable)")
                         }
+                    }
+                    val cachedHeaders = streamHeadersMap[uriStr]
+                    if (!cachedHeaders.isNullOrEmpty()) {
+                        return dataSpec.buildUpon()
+                            .setHttpRequestHeaders(dataSpec.httpRequestHeaders + cachedHeaders)
+                            .build()
                     }
                     return dataSpec
                 }
@@ -790,6 +867,7 @@ class PlaybackService : MediaLibraryService() {
                 idleDeck?.setAudioAttributes(media3AudioAttributes, false)
                 exoPlayer?.setAudioAttributes(media3AudioAttributes, true)
                 EqualizerManager.attachToAudioSession(exoPlayer?.audioSessionId ?: 0)
+                EqStudioDsp.attachToSession(exoPlayer?.audioSessionId ?: 0)
                 onTrackBecameActive(newTrack)
                 prefetchUpcomingTracks()
             },
@@ -836,7 +914,9 @@ class PlaybackService : MediaLibraryService() {
                 }
             },
             handoffFraction = SettingsManager.handoffFraction,
-            fallbackFadeTimeoutMs = SettingsManager.fallbackFadeTimeoutMs.toLong()
+            fallbackFadeTimeoutMs = SettingsManager.fallbackFadeTimeoutMs.toLong(),
+            targetSpeedProvider = { userSpeed },
+            targetPitchProvider = { userPitch }
         )
         crossfadeController = controller
         exoPlayer = deckA
@@ -1034,8 +1114,10 @@ class PlaybackService : MediaLibraryService() {
                 val nextAnalysis = AutomixEngine.analyzeTrack(nextTrack)
                 val bpmMatch = AutomixCompatibilityAnalyzer.bpmMatch(activeAnalysis.bpm, nextAnalysis.bpm)
 
+                scheduledFor = key
                 val (currentCueMs, snippetDurationMs) = BestPartAutomixManager.getBestPartCueAndDuration(activeTrack)
                 val (nextCueMs, _) = BestPartAutomixManager.getBestPartCueAndDuration(nextTrack)
+                if (scheduledFor != key || QueueManager.currentTrack?.id != activeTrack.id) return@launch
 
                 val triggerMs = (currentCueMs + snippetDurationMs - BestPartAutomixManager.CROSSFADE_FADE_MS)
                     .coerceAtLeast(active.currentPosition + 1000L)
@@ -1049,7 +1131,6 @@ class PlaybackService : MediaLibraryService() {
                     incomingCueTime = nextCueMs / 1000.0
                 )
 
-                scheduledFor = key
                 val nextMediaItem = buildMediaItem(nextTrack)
                 crossfadeController?.prepareIncoming(nextMediaItem, plan, plan.fadeCurve, nextCueMs)
 
@@ -1236,9 +1317,6 @@ class PlaybackService : MediaLibraryService() {
 
     private fun onTrackBecameActive(track: Track) {
         PlaybackTracker.onPlaying(track.id)
-        serviceScope.launch {
-            RecapRepository.logTrackListening(track, track.durationMs.coerceAtLeast(30000L))
-        }
         MusicAppWidgetProvider.isPlaying = exoPlayer?.isPlaying == true
         MusicAppWidgetProvider.currentPositionMs = exoPlayer?.currentPosition ?: 0L
         MusicAppWidgetProvider.totalDurationMs = exoPlayer?.duration?.coerceAtLeast(0L) ?: 0L
@@ -1346,21 +1424,16 @@ class PlaybackService : MediaLibraryService() {
                 if (BestPartAutomixManager.isBestPartAutomixActive) {
                     serviceScope.launch {
                         val (startCueMs, _) = BestPartAutomixManager.getBestPartCueAndDuration(track)
-                        if (startCueMs > 0L) {
+                        if (startCueMs > 0L &&
+                            QueueManager.currentTrack?.id == track.id &&
+                            activeP === exoPlayer
+                        ) {
                             activeP.seekTo(startCueMs)
                         }
                     }
                 }
             } catch (e: Exception) {
                 Log.w("PlaybackService", "Failed to start playback: ${e.message}")
-            }
-
-            try {
-                if (wakeLock?.isHeld == false) {
-                    wakeLock?.acquire(3 * 60 * 60 * 1000L)
-                }
-            } catch (e: Exception) {
-                Log.w("PlaybackService", "WakeLock acquire error: ${e.message}")
             }
 
             // Background Pre-fetching of Next Tracks in Queue
@@ -1440,6 +1513,7 @@ class PlaybackService : MediaLibraryService() {
             }
         } catch (_: Exception) {}
         activeServiceInstance = null
+        EqStudioDsp.releaseEffects()
         exoPlayer?.release()
         idleDeck?.release()
         exoPlayer = null
@@ -1492,6 +1566,11 @@ class PlaybackService : MediaLibraryService() {
             val params = PlaybackParameters(speed, pitch)
             activeServiceInstance?.exoPlayer?.playbackParameters = params
             activeServiceInstance?.idleDeck?.playbackParameters = params
+        }
+
+        fun applyLiveAudioDsp() {
+            applyPlaybackParameters(SettingsManager.playbackSpeed, SettingsManager.playbackPitch)
+            refreshSkipSilence()
         }
 
         fun updateVocalAttenuator(enabled: Boolean, level: Float) {

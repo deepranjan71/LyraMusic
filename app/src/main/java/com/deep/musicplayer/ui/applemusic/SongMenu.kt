@@ -8,8 +8,8 @@ import android.widget.Toast
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
-import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.*
@@ -18,6 +18,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.HeartBroken
@@ -27,16 +28,21 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import coil.compose.AsyncImage
 import com.deep.musicplayer.Album
 import com.deep.musicplayer.Artist
 import com.deep.musicplayer.ArtistRadioQueue
@@ -46,13 +52,18 @@ import com.deep.musicplayer.LikedSongsManager
 import com.deep.musicplayer.PlaybackQualityManager
 import com.deep.musicplayer.PlaylistManager
 import com.deep.musicplayer.QueueManager
-import com.deep.musicplayer.SettingsManager
 import com.deep.musicplayer.SleepTimerManager
+import com.deep.musicplayer.TasteProfileManager
 import com.deep.musicplayer.Track
+import com.deep.musicplayer.automix.AnalysisCache
+import com.deep.musicplayer.automix.AutomixCompatibilityAnalyzer
+import com.deep.musicplayer.automix.TrackAnalysis
 import com.deep.musicplayer.downloadTrackToDevice
 import com.deep.musicplayer.ui.components.HeldItem
 import com.deep.musicplayer.ui.components.LongPressOrigin
 import com.deep.musicplayer.ui.lyrics.LyricAdjustBottomSheet
+import java.time.Year
+import java.util.Locale
 
 data class SongMenuContext(
     val inLibrary: Boolean = false,
@@ -71,12 +82,13 @@ object MusicNavigator {
 }
 
 val defaultOnGoToAlbum: (Track) -> Unit = { trk ->
+    val year = runCatching { Year.now().value.toString() }.getOrDefault("2026")
     val album = Album(
         id = "album_${trk.id}",
         title = trk.title,
         artist = trk.artist,
         coverUrl = trk.thumbnailUrl,
-        year = "2026",
+        year = year,
         tracks = listOf(trk)
     )
     MusicNavigator.onOpenAlbum?.invoke(album)
@@ -123,11 +135,6 @@ class SongMenuState {
 @Composable
 fun rememberSongMenuState() = remember { SongMenuState() }
 
-/**
- * Universal One-Sided Glass Blur Context Menu.
- * Docks as a frosted glass floating card on the right side of the screen,
- * matching the user's design layout with 100% interactive options.
- */
 @Composable
 fun SongMenuHost(
     state: SongMenuState,
@@ -168,6 +175,7 @@ fun AppleMusicContextMenuPopover(
     runAction: ((Track) -> Unit) -> Unit
 ) {
     val context = LocalContext.current
+    val accent = LocalAppGlassAccent.current
     var isVisible by remember { mutableStateOf(false) }
 
     var showPlaylistDialog by remember { mutableStateOf(false) }
@@ -184,132 +192,196 @@ fun AppleMusicContextMenuPopover(
 
     val translationX by animateFloatAsState(
         targetValue = if (isVisible) 0f else 180f,
-        animationSpec = spring(dampingRatio = 0.82f, stiffness = 340f),
+        animationSpec = spring(dampingRatio = 0.80f, stiffness = 360f),
         label = "menuSlide"
+    )
+    val scale by animateFloatAsState(
+        targetValue = if (isVisible) 1f else 0.94f,
+        animationSpec = spring(dampingRatio = 0.82f, stiffness = 380f),
+        label = "menuScale"
     )
     val alpha by animateFloatAsState(
         targetValue = if (isVisible) 1f else 0f,
-        animationSpec = tween(180),
+        animationSpec = tween(170),
         label = "menuAlpha"
     )
 
-    LaunchedEffect(Unit) {
-        isVisible = true
-    }
+    LaunchedEffect(Unit) { isVisible = true }
 
-    Dialog(
-        onDismissRequest = onDismiss,
-        properties = DialogProperties(
-            usePlatformDefaultWidth = false,
-            dismissOnBackPress = true,
-            dismissOnClickOutside = true
-        )
-    ) {
-        Box(
-            modifier = Modifier
-                .fillMaxSize()
-                .background(Color.Black.copy(alpha = 0.55f))
-                .clickable(
-                    interactionSource = remember { MutableInteractionSource() },
-                    indication = null,
-                    onClick = onDismiss
-                ),
-            contentAlignment = Alignment.CenterEnd
+    // Hide the main popover while a sub-dialog is open so two glass modals don't stack
+    if (!showPlaylistDialog && !showCreatePlaylistDialog && !showSongInfoDialog && !showSleepTimerDialog && !showLyricsOffsetSheet) {
+        Dialog(
+            onDismissRequest = onDismiss,
+            properties = DialogProperties(
+                usePlatformDefaultWidth = false,
+                dismissOnBackPress = true,
+                dismissOnClickOutside = true
+            )
         ) {
-            // One-Sided Glass Card Docked on the Right
-            Surface(
-                shape = RoundedCornerShape(28.dp),
-                color = Color(0xFF1D1D21).copy(alpha = 0.94f),
-                border = BorderStroke(0.5.dp, Color.White.copy(alpha = 0.18f)),
-                shadowElevation = 24.dp,
+            Box(
                 modifier = Modifier
-                    .width(310.dp)
-                    .padding(end = 16.dp, top = 32.dp, bottom = 32.dp)
-                    .graphicsLayer {
-                        this.translationX = translationX
-                        this.alpha = alpha
-                    }
+                    .fillMaxSize()
+                    .background(Color.Black.copy(alpha = 0.52f * alpha))
                     .clickable(
                         interactionSource = remember { MutableInteractionSource() },
                         indication = null,
-                        onClick = {} // Intercept click inside card
-                    )
+                        onClick = onDismiss
+                    ),
+                contentAlignment = Alignment.CenterEnd
             ) {
+                val cardShape = RoundedCornerShape(28.dp)
+                // sampleBackdrop = false inside Dialog window prevents cross-window blank/self-blur
                 Column(
                     modifier = Modifier
-                        .fillMaxWidth()
+                        .width(316.dp)
+                        .padding(end = 14.dp, top = 32.dp, bottom = 32.dp)
+                        .graphicsLayer {
+                            this.translationX = translationX
+                            this.scaleX = scale
+                            this.scaleY = scale
+                            this.alpha = alpha
+                        }
+                        .appGlass(
+                            shape = cardShape,
+                            tier = GlassTier.DIALOG,
+                            sampleBackdrop = false
+                        )
+                        .background(
+                            Brush.verticalGradient(
+                                listOf(
+                                    Color.White.copy(alpha = 0.08f),
+                                    Color.Transparent,
+                                    Color.Black.copy(alpha = 0.25f)
+                                )
+                            ),
+                            shape = cardShape
+                        )
+                        .clickable(
+                            interactionSource = remember { MutableInteractionSource() },
+                            indication = null,
+                            onClick = {}
+                        )
                         .verticalScroll(rememberScrollState())
-                        .padding(vertical = 12.dp)
+                        .padding(vertical = 14.dp)
                 ) {
-                    // 1. Top Action Grid: Like | Dislike | Share
+                    // 0. Compact Track Preview Header
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(horizontal = 12.dp, vertical = 6.dp),
-                        horizontalArrangement = Arrangement.SpaceEvenly,
+                            .padding(horizontal = 16.dp, vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        val artUrl = heldItem?.artworkUrl?.takeIf { it.isNotBlank() } ?: track.thumbnailUrl
+                        AsyncImage(
+                            model = artUrl,
+                            contentDescription = track.title,
+                            contentScale = ContentScale.Crop,
+                            modifier = Modifier
+                                .size(46.dp)
+                                .clip(RoundedCornerShape(11.dp))
+                                .border(0.6.dp, Color.White.copy(alpha = 0.24f), RoundedCornerShape(11.dp))
+                                .background(Color.White.copy(alpha = 0.08f))
+                        )
+                        Spacer(modifier = Modifier.width(12.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = track.title,
+                                color = Color.White,
+                                fontSize = 15.sp,
+                                fontWeight = FontWeight.Bold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Spacer(modifier = Modifier.height(2.dp))
+                            Text(
+                                text = track.artist,
+                                color = Color.White.copy(alpha = 0.65f),
+                                fontSize = 12.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+
+                    Spacer(modifier = Modifier.height(10.dp))
+
+                    // 1. Top Tactile Glass Action Grid: Like | Dislike | Share
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 14.dp, vertical = 4.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         MenuTopActionButton(
                             icon = if (isLiked) Icons.Rounded.Star else Icons.Rounded.StarBorder,
-                            label = "Like",
-                            tint = if (isLiked) Color(0xFFFFCC00) else Color.White
+                            label = if (isLiked) "Liked" else "Like",
+                            tint = if (isLiked) Color(0xFFFFD60A) else Color.White,
+                            highlighted = isLiked,
+                            modifier = Modifier.weight(1f)
                         ) {
                             runAction { trk ->
+                                val nowLiked = !LikedSongsManager.isLiked(trk)
                                 LikedSongsManager.toggleLike(trk)
-                                Toast.makeText(context, if (!isLiked) "Added to Favorites" else "Removed from Favorites", Toast.LENGTH_SHORT).show()
+                                Toast.makeText(
+                                    context,
+                                    if (nowLiked) "Added to Favorites" else "Removed from Favorites",
+                                    Toast.LENGTH_SHORT
+                                ).show()
                             }
                         }
 
                         MenuTopActionButton(
                             icon = Icons.Default.HeartBroken,
                             label = "Dislike",
-                            tint = Color.White
+                            tint = Color.White,
+                            modifier = Modifier.weight(1f)
                         ) {
                             runAction { trk ->
                                 if (LikedSongsManager.isLiked(trk)) {
                                     LikedSongsManager.toggleLike(trk)
-                                    Toast.makeText(context, "Removed from Library", Toast.LENGTH_SHORT).show()
-                                } else {
-                                    Toast.makeText(context, "Song disliked", Toast.LENGTH_SHORT).show()
                                 }
+                                TasteProfileManager.markTrackNotForMe(trk)
+                                TasteProfileManager.flush()
+                                actions.onSuggestLess(trk)
+                                Toast.makeText(context, "Showing less like this", Toast.LENGTH_SHORT).show()
                             }
                         }
 
                         MenuTopActionButton(
                             icon = Icons.Rounded.Share,
                             label = "Share",
-                            tint = Color.White
+                            tint = Color.White,
+                            modifier = Modifier.weight(1f)
                         ) {
                             runAction { trk -> shareTrack(context, trk) }
                         }
                     }
 
-                    // 3. Playlists & Queue Controls
+                    Spacer(modifier = Modifier.height(6.dp))
+                    SideMenuSeparator()
+
+                    // 2. Playlists & Recommendations
                     SideMenuItemRow(
                         label = "Add to playlist",
                         icon = Icons.Rounded.PlaylistAdd
-                    ) {
-                        showPlaylistDialog = true
-                    }
+                    ) { showPlaylistDialog = true }
 
                     if (ctx.showRecommendationFeedback) {
                         SideMenuItemRow(
                             label = "Not for me",
                             icon = Icons.Default.HeartBroken
-                        ) {
-                            runAction(actions.onSuggestLess)
-                        }
+                        ) { runAction(actions.onSuggestLess) }
 
                         SideMenuItemRow(
                             label = "Hide ${track.artist}",
                             icon = Icons.Rounded.VisibilityOff
-                        ) {
-                            runAction(actions.onHideArtist)
-                        }
+                        ) { runAction(actions.onHideArtist) }
                     }
 
                     SideMenuSeparator()
 
+                    // 3. Queue & Playback Controls
                     SideMenuItemRow(
                         label = "Start radio",
                         icon = Icons.Rounded.RssFeed
@@ -323,7 +395,8 @@ fun AppleMusicContextMenuPopover(
 
                     SideMenuItemRow(
                         label = "Play Best Part",
-                        icon = Icons.Rounded.Stars
+                        icon = Icons.Rounded.Stars,
+                        iconTint = accent
                     ) {
                         runAction { trk ->
                             val bestMs = BestPartCalculator.calculateBestPartMs(trk)
@@ -354,7 +427,8 @@ fun AppleMusicContextMenuPopover(
 
                     SideMenuItemRow(
                         label = if (isDownloaded) "Downloaded" else "Download",
-                        icon = if (isDownloaded) Icons.Rounded.DownloadDone else Icons.Rounded.ArrowCircleDown
+                        icon = if (isDownloaded) Icons.Rounded.DownloadDone else Icons.Rounded.ArrowCircleDown,
+                        iconTint = if (isDownloaded) Color(0xFF30D158) else Color.White
                     ) {
                         runAction { trk ->
                             if (isDownloaded) {
@@ -365,70 +439,60 @@ fun AppleMusicContextMenuPopover(
                         }
                     }
 
-                    SideMenuItemRow(
-                        label = "Remove from cache",
-                        icon = Icons.Rounded.DeleteOutline
-                    ) {
-                        runAction { trk ->
-                            DownloadedSongsManager.removeDownloadedTrack(context, trk)
-                            Toast.makeText(context, "Removed track from local storage", Toast.LENGTH_SHORT).show()
+                    if (isDownloaded) {
+                        SideMenuItemRow(
+                            label = "Remove download",
+                            icon = Icons.Rounded.DeleteOutline,
+                            iconTint = Color(0xFFFF453A)
+                        ) {
+                            runAction { trk ->
+                                DownloadedSongsManager.removeDownloadedTrack(context, trk)
+                                Toast.makeText(context, "Removed from offline storage", Toast.LENGTH_SHORT).show()
+                            }
                         }
                     }
 
                     SideMenuSeparator()
 
-                    // 4. Open Album, Artist & Song Info
+                    // 4. Navigation & Info
                     SideMenuItemRow(
                         label = "Open album",
                         subtitle = track.title,
                         icon = Icons.Rounded.Album
-                    ) {
-                        runAction(actions.onGoToAlbum)
-                    }
+                    ) { runAction(actions.onGoToAlbum) }
 
                     SideMenuItemRow(
                         label = "Open artist",
                         subtitle = track.artist,
                         icon = Icons.Rounded.Mic
-                    ) {
-                        runAction { trk ->
-                            actions.onGoToArtist(trk)
-                        }
-                    }
+                    ) { runAction(actions.onGoToArtist) }
 
                     SideMenuItemRow(
                         label = "Song Info",
                         icon = Icons.Rounded.Info
-                    ) {
-                        showSongInfoDialog = true
-                    }
+                    ) { showSongInfoDialog = true }
 
                     SideMenuSeparator()
 
-                    // 5. Tools & Logs
+                    // 5. Audio Tools
                     SideMenuItemRow(
                         label = "Equalizer & Sound Effects",
                         icon = Icons.Rounded.Equalizer
-                    ) {
-                        runAction(actions.onEqualizer)
-                    }
+                    ) { runAction(actions.onEqualizer) }
 
                     SideMenuItemRow(
                         label = "Sleep timer",
+                        subtitle = if (SleepTimerManager.isTimerRunning) "Timer active" else null,
                         icon = Icons.Rounded.Bedtime
-                    ) {
-                        showSleepTimerDialog = true
-                    }
+                    ) { showSleepTimerDialog = true }
 
                     SideMenuItemRow(
                         label = "Lyrics offset",
                         icon = Icons.Rounded.Tune
-                    ) {
-                        showLyricsOffsetSheet = true
-                    }
+                    ) { showLyricsOffsetSheet = true }
 
                     SideMenuItemRow(
-                        label = "Copy log",
+                        label = "Copy debug log",
                         icon = Icons.Rounded.BugReport
                     ) {
                         val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
@@ -442,115 +506,167 @@ fun AppleMusicContextMenuPopover(
         }
     }
 
-    // Select Playlist Dialog
+    // ---------- Glass Sub-Dialogs ----------
+
     if (showPlaylistDialog) {
-        AlertDialog(
+        Dialog(
             onDismissRequest = { showPlaylistDialog = false },
-            title = { Text("Add to Playlist", color = Color.White, fontWeight = FontWeight.Bold) },
-            text = {
-                Column(modifier = Modifier.fillMaxWidth()) {
-                    OutlinedButton(
-                        onClick = { showCreatePlaylistDialog = true },
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Icon(Icons.Rounded.Add, contentDescription = null, tint = Color.White)
-                        Spacer(modifier = Modifier.width(8.dp))
-                        Text("Create New Playlist", color = Color.White)
-                    }
+            properties = DialogProperties(usePlatformDefaultWidth = false)
+        ) {
+            GlassDialogSurface(modifier = Modifier.fillMaxWidth().padding(horizontal = 24.dp)) {
+                Text("Add to Playlist", color = Color.White, fontSize = 20.sp, fontWeight = FontWeight.Bold)
+                Spacer(modifier = Modifier.height(14.dp))
 
-                    Spacer(modifier = Modifier.height(12.dp))
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .appGlass(shape = CircleShape, tier = GlassTier.ACCENT, sampleBackdrop = false)
+                        .bouncyClick { showCreatePlaylistDialog = true }
+                        .padding(vertical = 12.dp),
+                    horizontalArrangement = Arrangement.Center,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Icon(Icons.Rounded.Add, null, tint = Color.White, modifier = Modifier.size(19.dp))
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text("Create New Playlist", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 14.sp)
+                }
 
-                    if (userPlaylists.isEmpty()) {
-                        Text(
-                            text = "No custom playlists yet. Create one above!",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = Color.White.copy(0.6f)
-                        )
-                    } else {
-                        LazyColumn(modifier = Modifier.heightIn(max = 240.dp)) {
-                            items(userPlaylists) { playlist ->
-                                Row(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .clickable {
-                                            val added = PlaylistManager.addTrackToPlaylist(playlist.id, track)
-                                            val msg = if (added) "Added to ${playlist.title}" else "Already in ${playlist.title}"
-                                            Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
-                                            showPlaylistDialog = false
-                                            onDismiss()
-                                        }
-                                        .padding(vertical = 10.dp, horizontal = 4.dp),
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    Text(
-                                        text = playlist.title,
-                                        style = MaterialTheme.typography.bodyLarge,
-                                        fontWeight = FontWeight.SemiBold,
-                                        color = Color.White,
-                                        modifier = Modifier.weight(1f)
-                                    )
-                                    Text(
-                                        text = "${playlist.tracks.size} songs",
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = Color.White.copy(0.6f)
-                                    )
-                                }
+                Spacer(modifier = Modifier.height(12.dp))
+
+                if (userPlaylists.isEmpty()) {
+                    Text(
+                        text = "No custom playlists yet. Create one above!",
+                        color = Color.White.copy(alpha = 0.60f),
+                        fontSize = 13.sp,
+                        modifier = Modifier.padding(vertical = 10.dp)
+                    )
+                } else {
+                    LazyColumn(modifier = Modifier.heightIn(max = 260.dp)) {
+                        items(userPlaylists, key = { it.id }) { playlist ->
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(14.dp))
+                                    .clickable {
+                                        val added = PlaylistManager.addTrackToPlaylist(playlist.id, track)
+                                        val msg = if (added) "Added to ${playlist.title}" else "Already in ${playlist.title}"
+                                        Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+                                        showPlaylistDialog = false
+                                        onDismiss()
+                                    }
+                                    .padding(horizontal = 10.dp, vertical = 12.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = playlist.title,
+                                    color = Color.White,
+                                    fontSize = 15.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                Text(
+                                    text = "${playlist.tracks.size} songs",
+                                    color = Color.White.copy(alpha = 0.58f),
+                                    fontSize = 12.sp
+                                )
                             }
                         }
                     }
                 }
-            },
-            confirmButton = {
-                TextButton(onClick = { showPlaylistDialog = false }) {
-                    Text("Close", color = Color.White)
-                }
-            },
-            containerColor = Color(0xFF1E1E22)
-        )
-    }
 
-    // Create Playlist Dialog
-    if (showCreatePlaylistDialog) {
-        AlertDialog(
-            onDismissRequest = { showCreatePlaylistDialog = false },
-            title = { Text("New Playlist", color = Color.White, fontWeight = FontWeight.Bold) },
-            text = {
-                OutlinedTextField(
-                    value = newPlaylistTitle,
-                    onValueChange = { newPlaylistTitle = it },
-                    label = { Text("Playlist Title") },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth()
-                )
-            },
-            confirmButton = {
-                TextButton(onClick = {
-                    if (newPlaylistTitle.isNotBlank()) {
-                        val created = PlaylistManager.createPlaylist(newPlaylistTitle)
-                        if (created != null) {
-                            PlaylistManager.addTrackToPlaylist(created.id, track)
-                            Toast.makeText(context, "Added to ${created.title}", Toast.LENGTH_SHORT).show()
-                        }
-                        newPlaylistTitle = ""
-                        showCreatePlaylistDialog = false
-                        showPlaylistDialog = false
-                        onDismiss()
+                Spacer(modifier = Modifier.height(10.dp))
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                    TextButton(onClick = { showPlaylistDialog = false }) {
+                        Text("Close", color = Color.White.copy(alpha = 0.78f))
                     }
-                }) {
-                    Text("Create & Add", color = Color.White, fontWeight = FontWeight.Bold)
                 }
-            },
-            dismissButton = {
-                TextButton(onClick = { showCreatePlaylistDialog = false }) {
-                    Text("Cancel", color = Color.White.copy(0.6f))
-                }
-            },
-            containerColor = Color(0xFF1E1E22)
-        )
+            }
+        }
     }
 
-    // Song Info Dialog (Matching Apple Music style from screenshot)
+    if (showCreatePlaylistDialog) {
+        Dialog(
+            onDismissRequest = { showCreatePlaylistDialog = false },
+            properties = DialogProperties(usePlatformDefaultWidth = false)
+        ) {
+            GlassDialogSurface(modifier = Modifier.fillMaxWidth().padding(horizontal = 24.dp)) {
+                Text("New Playlist", color = Color.White, fontSize = 20.sp, fontWeight = FontWeight.Bold)
+                Spacer(modifier = Modifier.height(14.dp))
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(48.dp)
+                        .appGlass(shape = CircleShape, tier = GlassTier.SUBTLE, sampleBackdrop = false)
+                        .padding(horizontal = 16.dp),
+                    contentAlignment = Alignment.CenterStart
+                ) {
+                    if (newPlaylistTitle.isEmpty()) {
+                        Text("Playlist title...", color = Color.White.copy(alpha = 0.45f), fontSize = 15.sp)
+                    }
+                    BasicTextField(
+                        value = newPlaylistTitle,
+                        onValueChange = { newPlaylistTitle = it },
+                        singleLine = true,
+                        textStyle = TextStyle(color = Color.White, fontSize = 15.sp, fontWeight = FontWeight.Medium),
+                        cursorBrush = SolidColor(accent),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+                Spacer(modifier = Modifier.height(18.dp))
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                    TextButton(onClick = { showCreatePlaylistDialog = false }) {
+                        Text("Cancel", color = Color.White.copy(alpha = 0.65f))
+                    }
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Button(
+                        enabled = newPlaylistTitle.isNotBlank(),
+                        onClick = {
+                            val created = PlaylistManager.createPlaylist(newPlaylistTitle.trim())
+                            if (created != null) {
+                                PlaylistManager.addTrackToPlaylist(created.id, track)
+                                Toast.makeText(context, "Added to ${created.title}", Toast.LENGTH_SHORT).show()
+                            }
+                            newPlaylistTitle = ""
+                            showCreatePlaylistDialog = false
+                            showPlaylistDialog = false
+                            onDismiss()
+                        },
+                        shape = CircleShape,
+                        colors = ButtonDefaults.buttonColors(containerColor = accent, contentColor = Color.White)
+                    ) {
+                        Text("Create & Add", fontWeight = FontWeight.Bold)
+                    }
+                }
+            }
+        }
+    }
+
+    // Real Track Metadata Glass Info Dialog (replaces hardcoded fake stats)
     if (showSongInfoDialog) {
+        val analysis = remember(track.id) { AnalysisCache.get(track.id) }
+        val durationLabel = remember(track.durationMs) {
+            if (track.durationMs > 0L) {
+                val sec = track.durationMs / 1000L
+                String.format(Locale.US, "%d:%02d", sec / 60, sec % 60)
+            } else "Stream"
+        }
+        val sourceLabel = remember(track.id, track.audioUri) {
+            when {
+                !track.audioUri.isNullOrBlank() -> "On-Device Storage"
+                track.id.startsWith("spotify_") -> "Spotify Matched"
+                track.id.startsWith("yt_") -> "YouTube Music"
+                else -> "Lyra Stream"
+            }
+        }
+        val bpmKeyLabel = remember(analysis) {
+            if (analysis != null && analysis.status == TrackAnalysis.STATUS_READY) {
+                val camelot = AutomixCompatibilityAnalyzer.toCamelotCode(analysis.key) ?: analysis.key
+                "${analysis.bpm.toInt()} BPM • $camelot"
+            } else "Not analysed yet"
+        }
+
         Dialog(
             onDismissRequest = {
                 showSongInfoDialog = false
@@ -558,121 +674,126 @@ fun AppleMusicContextMenuPopover(
             },
             properties = DialogProperties(usePlatformDefaultWidth = false)
         ) {
-            Surface(
-                shape = RoundedCornerShape(28.dp),
-                color = Color(0xFF1C1C1E),
-                border = BorderStroke(1.dp, Color.White.copy(alpha = 0.15f)),
-                modifier = Modifier
-                    .padding(24.dp)
-                    .fillMaxWidth(0.90f)
-            ) {
+            GlassDialogSurface(modifier = Modifier.fillMaxWidth().padding(horizontal = 24.dp)) {
                 Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(24.dp),
+                    modifier = Modifier.fillMaxWidth(),
                     horizontalAlignment = Alignment.CenterHorizontally
                 ) {
-                    Text(
-                        text = "Song Info",
-                        color = Color.White,
-                        fontSize = 18.sp,
-                        fontWeight = FontWeight.Bold
+                    AsyncImage(
+                        model = track.thumbnailUrl,
+                        contentDescription = track.title,
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier
+                            .size(64.dp)
+                            .clip(RoundedCornerShape(14.dp))
+                            .border(0.75.dp, Color.White.copy(alpha = 0.25f), RoundedCornerShape(14.dp))
                     )
-                    Spacer(modifier = Modifier.height(8.dp))
+                    Spacer(modifier = Modifier.height(12.dp))
                     Text(
                         text = track.title,
                         color = Color.White,
-                        fontSize = 16.sp,
-                        fontWeight = FontWeight.SemiBold,
+                        fontSize = 17.sp,
+                        fontWeight = FontWeight.Bold,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
                     Text(
                         text = track.artist,
-                        color = Color.White.copy(alpha = 0.7f),
+                        color = Color.White.copy(alpha = 0.68f),
                         fontSize = 13.sp,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
 
-                    Spacer(modifier = Modifier.height(18.dp))
-                    HorizontalDivider(color = Color.White.copy(alpha = 0.15f))
-                    Spacer(modifier = Modifier.height(12.dp))
+                    Spacer(modifier = Modifier.height(16.dp))
+                    HorizontalDivider(color = Color.White.copy(alpha = 0.12f), thickness = 0.5.dp)
+                    Spacer(modifier = Modifier.height(10.dp))
 
-                    SongInfoPopupRow("Album", track.title)
-                    SongInfoPopupRow("Release date", "2024-06-26")
-                    SongInfoPopupRow("Plays / views", "12M")
-                    SongInfoPopupRow("Likes", "106K")
-                    SongInfoPopupRow("Comments", "944")
+                    SongInfoPopupRow("Source", sourceLabel)
+                    SongInfoPopupRow("Duration", durationLabel)
+                    SongInfoPopupRow("Audio Stream", PlaybackQualityManager.currentBitrateText.ifBlank { "Adaptive AAC/Opus" })
+                    SongInfoPopupRow("Tempo & Key", bpmKeyLabel)
+                    SongInfoPopupRow("Offline Status", if (isDownloaded) "Downloaded" else "Streaming")
+                    SongInfoPopupRow("Track ID", track.id.removePrefix("yt_").take(14))
 
-                    Spacer(modifier = Modifier.height(24.dp))
+                    Spacer(modifier = Modifier.height(20.dp))
 
                     Button(
                         onClick = {
                             showSongInfoDialog = false
                             onDismiss()
                         },
-                        shape = RoundedCornerShape(16.dp),
-                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF3A3A3C)),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(48.dp)
+                        shape = CircleShape,
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = Color.White.copy(alpha = 0.16f),
+                            contentColor = Color.White
+                        ),
+                        modifier = Modifier.fillMaxWidth().height(46.dp)
                     ) {
-                        Text(
-                            text = "Done",
-                            color = Color.White,
-                            fontSize = 15.sp,
-                            fontWeight = FontWeight.Bold
-                        )
+                        Text("Done", fontSize = 15.sp, fontWeight = FontWeight.Bold)
                     }
                 }
             }
         }
     }
 
-    // Sleep Timer Dialog
     if (showSleepTimerDialog) {
         var timerMinutes by remember { mutableFloatStateOf(30f) }
-        AlertDialog(
+        Dialog(
             onDismissRequest = { showSleepTimerDialog = false },
-            title = { Text("Sleep Timer", color = Color.White, fontWeight = FontWeight.Bold) },
-            text = {
-                Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.fillMaxWidth()) {
-                    Text(
-                        text = "${timerMinutes.toInt()} Minutes",
-                        style = MaterialTheme.typography.titleMedium,
-                        fontWeight = FontWeight.Bold,
-                        color = Color.White
+            properties = DialogProperties(usePlatformDefaultWidth = false)
+        ) {
+            GlassDialogSurface(modifier = Modifier.fillMaxWidth().padding(horizontal = 24.dp)) {
+                Text("Sleep Timer", color = Color.White, fontSize = 20.sp, fontWeight = FontWeight.Bold)
+                Spacer(modifier = Modifier.height(12.dp))
+                Text(
+                    text = "${timerMinutes.toInt()} Minutes",
+                    fontSize = 26.sp,
+                    fontWeight = FontWeight.ExtraBold,
+                    color = accent,
+                    modifier = Modifier.align(Alignment.CenterHorizontally)
+                )
+                Spacer(modifier = Modifier.height(8.dp))
+                Slider(
+                    value = timerMinutes,
+                    onValueChange = { timerMinutes = it },
+                    valueRange = 5f..120f,
+                    steps = 22,
+                    colors = SliderDefaults.colors(
+                        thumbColor = Color.White,
+                        activeTrackColor = accent,
+                        inactiveTrackColor = Color.White.copy(alpha = 0.18f)
                     )
-                    Spacer(Modifier.height(12.dp))
-                    Slider(
-                        value = timerMinutes,
-                        onValueChange = { timerMinutes = it },
-                        valueRange = 5f..120f,
-                        steps = 22
-                    )
+                )
+                Spacer(modifier = Modifier.height(14.dp))
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                    TextButton(onClick = {
+                        if (SleepTimerManager.isTimerRunning) SleepTimerManager.stopTimer()
+                        showSleepTimerDialog = false
+                    }) {
+                        Text(
+                            if (SleepTimerManager.isTimerRunning) "Stop Timer" else "Cancel",
+                            color = Color.White.copy(alpha = 0.70f)
+                        )
+                    }
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Button(
+                        onClick = {
+                            SleepTimerManager.startTimer(timerMinutes.toInt())
+                            Toast.makeText(context, "Sleep timer set for ${timerMinutes.toInt()} mins", Toast.LENGTH_SHORT).show()
+                            showSleepTimerDialog = false
+                            onDismiss()
+                        },
+                        shape = CircleShape,
+                        colors = ButtonDefaults.buttonColors(containerColor = accent, contentColor = Color.White)
+                    ) {
+                        Text("Start Timer", fontWeight = FontWeight.Bold)
+                    }
                 }
-            },
-            confirmButton = {
-                TextButton(onClick = {
-                    SleepTimerManager.startTimer(timerMinutes.toInt())
-                    Toast.makeText(context, "Sleep timer set for ${timerMinutes.toInt()} mins", Toast.LENGTH_SHORT).show()
-                    showSleepTimerDialog = false
-                    onDismiss()
-                }) {
-                    Text("Start Timer", color = Color.White, fontWeight = FontWeight.Bold)
-                }
-            },
-            dismissButton = {
-                TextButton(onClick = { showSleepTimerDialog = false }) {
-                    Text("Cancel", color = Color.White.copy(0.6f))
-                }
-            },
-            containerColor = Color(0xFF1E1E22)
-        )
+            }
+        }
     }
 
-    // Lyrics Offset Bottom Sheet
     if (showLyricsOffsetSheet) {
         LyricAdjustBottomSheet(
             currentOffsetMs = lyricsOffsetMs,
@@ -694,23 +815,12 @@ fun AppleMusicContextMenuPopover(
 @Composable
 private fun SongInfoPopupRow(label: String, value: String) {
     Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(vertical = 8.dp),
+        modifier = Modifier.fillMaxWidth().padding(vertical = 7.dp),
         horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.CenterVertically
     ) {
-        Text(
-            text = label,
-            color = Color.White.copy(alpha = 0.6f),
-            fontSize = 14.sp
-        )
-        Text(
-            text = value,
-            color = Color.White,
-            fontSize = 14.sp,
-            fontWeight = FontWeight.Medium
-        )
+        Text(text = label, color = Color.White.copy(alpha = 0.58f), fontSize = 13.sp)
+        Text(text = value, color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
     }
 }
 
@@ -719,28 +829,24 @@ private fun MenuTopActionButton(
     icon: ImageVector,
     label: String,
     tint: Color,
+    highlighted: Boolean = false,
+    modifier: Modifier = Modifier,
     onClick: () -> Unit
 ) {
     Column(
-        modifier = Modifier
-            .clip(RoundedCornerShape(12.dp))
-            .clickable(onClick = onClick)
-            .padding(horizontal = 14.dp, vertical = 8.dp),
+        modifier = modifier
+            .appGlass(
+                shape = RoundedCornerShape(16.dp),
+                tier = if (highlighted) GlassTier.ACCENT else GlassTier.SUBTLE,
+                sampleBackdrop = false
+            )
+            .bouncyClick(onClick)
+            .padding(vertical = 10.dp),
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
-        Icon(
-            imageVector = icon,
-            contentDescription = label,
-            tint = tint,
-            modifier = Modifier.size(24.dp)
-        )
+        Icon(imageVector = icon, contentDescription = label, tint = tint, modifier = Modifier.size(22.dp))
         Spacer(modifier = Modifier.height(4.dp))
-        Text(
-            text = label,
-            fontSize = 12.sp,
-            fontWeight = FontWeight.SemiBold,
-            color = Color.White
-        )
+        Text(text = label, fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = Color.White)
     }
 }
 
@@ -749,6 +855,7 @@ private fun SideMenuItemRow(
     label: String,
     icon: ImageVector,
     subtitle: String? = null,
+    iconTint: Color = Color.White,
     onClick: () -> Unit
 ) {
     Row(
@@ -758,13 +865,8 @@ private fun SideMenuItemRow(
             .padding(horizontal = 18.dp, vertical = 11.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
-        Icon(
-            imageVector = icon,
-            contentDescription = label,
-            tint = Color.White,
-            modifier = Modifier.size(20.dp)
-        )
-        Spacer(modifier = Modifier.width(16.dp))
+        Icon(imageVector = icon, contentDescription = label, tint = iconTint, modifier = Modifier.size(20.dp))
+        Spacer(modifier = Modifier.width(15.dp))
         Column(modifier = Modifier.weight(1f)) {
             Text(
                 text = label,
@@ -775,7 +877,7 @@ private fun SideMenuItemRow(
                 overflow = TextOverflow.Ellipsis
             )
             if (!subtitle.isNullOrBlank()) {
-                Spacer(modifier = Modifier.height(2.dp))
+                Spacer(modifier = Modifier.height(1.dp))
                 Text(
                     text = subtitle,
                     fontSize = 12.sp,
@@ -791,15 +893,12 @@ private fun SideMenuItemRow(
 @Composable
 private fun SideMenuSeparator() {
     HorizontalDivider(
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(horizontal = 16.dp, vertical = 3.dp),
+        modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
         thickness = 0.5.dp,
-        color = Color.White.copy(alpha = 0.12f)
+        color = Color.White.copy(alpha = 0.10f)
     )
 }
 
-/** Basic share sheet. Track ids from InnerTubeEngine are "yt_<videoId>", so the prefix is stripped. */
 fun shareTrack(context: Context, track: Track) {
     val videoId = track.id.removePrefix("yt_")
     val text = "${track.title} \u2013 ${track.artist}\nhttps://music.youtube.com/watch?v=$videoId"

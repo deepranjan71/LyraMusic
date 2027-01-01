@@ -42,7 +42,8 @@ object BackupManager {
                 playlists = PlaylistManager.playlists.value
             )
             val jsonStr = gson.toJson(backup)
-            context.contentResolver.openOutputStream(targetUri)?.use { out ->
+            val outputStream = context.contentResolver.openOutputStream(targetUri) ?: return@withContext false
+            outputStream.use { out ->
                 OutputStreamWriter(out, Charsets.UTF_8).use { writer ->
                     writer.write(jsonStr)
                 }
@@ -65,17 +66,23 @@ object BackupManager {
 
             val backup = gson.fromJson(jsonStr, LyraBackupData::class.java) ?: return@withContext false
 
-            // Restore Liked Songs
-            for (trk in backup.likedTracks) {
-                if (!LikedSongsManager.isLiked(trk)) {
-                    LikedSongsManager.toggleLike(trk)
+            withContext(Dispatchers.Main) {
+                // Restore Liked Songs
+                for (trk in backup.likedTracks) {
+                    if (!LikedSongsManager.isLiked(trk)) {
+                        LikedSongsManager.toggleLike(trk)
+                    }
                 }
-            }
 
-            // Restore Custom Playlists
-            for (pl in backup.playlists) {
-                if (pl.title.isNotBlank() && pl.tracks.isNotEmpty()) {
-                    PlaylistManager.createPlaylistWithTracks(pl.title, pl.tracks)
+                // Restore Custom Playlists (skip exact title duplicates)
+                val existingTitles = PlaylistManager.playlists.value
+                    .map { it.title.trim().lowercase() }
+                    .toHashSet()
+                for (pl in backup.playlists) {
+                    val key = pl.title.trim().lowercase()
+                    if (pl.title.isNotBlank() && pl.tracks.isNotEmpty() && existingTitles.add(key)) {
+                        PlaylistManager.createPlaylistWithTracks(pl.title, pl.tracks)
+                    }
                 }
             }
 

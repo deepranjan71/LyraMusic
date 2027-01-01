@@ -41,15 +41,16 @@ object InnerTubeXResolver {
         withContext(Dispatchers.IO) {
             YouTubeRepository.resolveVideoWithNewPipe(videoId, cap)?.let { return@withContext it }
 
-            val resolved = InnerTubeEngine.resolveVideoStreamUrl(videoId, clientName = "TVHTML5_SIMPLY_EMBEDDED_PLAYER")
-                ?: InnerTubeEngine.resolveVideoStreamUrl(videoId, clientName = "ANDROID")
-                ?: InnerTubeEngine.resolveVideoStreamUrl(videoId, clientName = "WEB")
+            val resolved = InnerTubeEngine.resolveVideoStreamUrl(videoId, clientName = "ANDROID_VR", maxHeight = cap)
+                ?: InnerTubeEngine.resolveVideoStreamUrl(videoId, clientName = "TVHTML5_SIMPLY_EMBEDDED_PLAYER", maxHeight = cap)
+                ?: InnerTubeEngine.resolveVideoStreamUrl(videoId, clientName = "IOS", maxHeight = cap)
+                ?: InnerTubeEngine.resolveVideoStreamUrl(videoId, clientName = "WEB", maxHeight = cap)
             if (resolved == null || resolved.url.isBlank()) return@withContext null
             VideoStream(
                 url = resolved.url,
                 aspect = 16f/9f,
                 heights = listOf(360, 480, 720, 1080),
-                height = 720,
+                height = resolved.height.takeIf { it > 0 } ?: cap,
                 profileId = resolved.clientName,
                 headers = resolved.headers
             )

@@ -215,12 +215,14 @@ object BestPartCalculator {
         val cacheKey = track.id
         if (cacheKey.isNotBlank()) {
             synchronized(memoryCache) {
-                memoryCache[cacheKey]?.let { return it }
+                memoryCache[cacheKey]
+                    ?.takeIf { it.source != BestPartStart.Source.FALLBACK }
+                    ?.let { return it }
             }
         }
         val effectiveHeatmap = heatmap ?: synchronized(heatmapCache) { heatmapCache[cacheKey] }
         val result = pick(effectiveHeatmap, lines, track.durationMs)
-        if (cacheKey.isNotBlank()) {
+        if (cacheKey.isNotBlank() && result.source != BestPartStart.Source.FALLBACK) {
             synchronized(memoryCache) {
                 memoryCache[cacheKey] = result
             }

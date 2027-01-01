@@ -62,8 +62,8 @@ fun SettingsBottomSheet(
             // Changelog Option
             SettingsRow(
                 icon = Icons.AutoMirrored.Filled.ListAlt,
-                title = "What's New in v3.6.0",
-                subtitle = "Firebase Crashlytics, Nepal IP fixes & background wake controls",
+                title = "What's New in v5.0.1",
+                subtitle = "YouTube Charts, Spotify Pathfinder, Liquid Glass & JSON Backup",
                 onClick = {
                     showChangelogDialog = true
                 }
@@ -73,7 +73,7 @@ fun SettingsBottomSheet(
             SettingsRow(
                 icon = Icons.Default.Info,
                 title = "About",
-                subtitle = "App version v3.6.0, developer info & credits",
+                subtitle = "App version v5.0.1, developer info & credits",
                 onClick = {
                     showAboutDialog = true
                 }
@@ -89,7 +89,7 @@ fun SettingsBottomSheet(
             onDismissRequest = { showChangelogDialog = false },
             title = {
                 Text(
-                    text = "What's New in v3.6.0 🚀",
+                    text = "What's New in v5.0.1 🚀",
                     style = MaterialTheme.typography.titleLarge,
                     fontWeight = FontWeight.Bold
                 )
@@ -99,13 +99,11 @@ fun SettingsBottomSheet(
                     modifier = Modifier.fillMaxWidth(),
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    Text("• 🌍 Global Search & Stream Engine: Works 100% in all 195 countries with automatic multi-engine fallbacks.", style = MaterialTheme.typography.bodySmall)
-                    Text("• 👑 Official Topic & Popularity Ranking: YouTube search sorted strictly by view count and official `- Topic` / VEVO channels.", style = MaterialTheme.typography.bodySmall)
-                    Text("• 🎧 Dynamic Player Quality Badge: Real-time badge showing exact bitrate (320 kbps MP3 / 160 kbps WebM / 128 kbps M4A).", style = MaterialTheme.typography.bodySmall)
-                    Text("• ⚡ Fast Seeking & RAM Back-Buffer: 30-second RAM back-buffer and keyframe snapping for instant timeline scrubbing.", style = MaterialTheme.typography.bodySmall)
-                    Text("• ⏭️ Background Pre-Fetching: Pre-resolves next track in queue for 0ms instant skipping.", style = MaterialTheme.typography.bodySmall)
-                    Text("• 🔍 Live Auto-Suggestions & History: Real-time dropdown suggestions, recent search history chips, and filter tabs.", style = MaterialTheme.typography.bodySmall)
-                    Text("• 🧼 2-Pass Title Cleaning & iTunes Verification: Strips uploader junk and verifies track metadata via iTunes for 100% lyrics accuracy.", style = MaterialTheme.typography.bodySmall)
+                    Text("• 📊 Official YouTube Charts & Taste Graph: Integrated official top charts, similar-artist recommendations, and personalized scene playlists.", style = MaterialTheme.typography.bodySmall)
+                    Text("• 🎨 Liquid Glass Kit: Optimized specular shading, inner glows, and 120Hz smooth fling scrolling without backdrop lag.", style = MaterialTheme.typography.bodySmall)
+                    Text("• 💚 Spotify Pathfinder & Canvas Vault: Web login, Pathfinder GraphQL home shelves, and Protobuf Canvas prefetching with 0ms lookups.", style = MaterialTheme.typography.bodySmall)
+                    Text("• 📁 1-Tap JSON Backup & Restore: Export and import liked songs and custom playlists under Settings → Storage.", style = MaterialTheme.typography.bodySmall)
+                    Text("• 🎬 Enhanced Video Resolution: Official music video matching with NewPipeExtractor fallback and live video status indicators.", style = MaterialTheme.typography.bodySmall)
                 }
             },
             confirmButton = {
@@ -153,7 +151,7 @@ fun SettingsBottomSheet(
                     AboutInfoRow(
                         icon = Icons.Default.Info,
                         label = "App Version",
-                        value = "v3.5.0"
+                        value = "v5.0.1"
                     )
 
                     AboutInfoRow(

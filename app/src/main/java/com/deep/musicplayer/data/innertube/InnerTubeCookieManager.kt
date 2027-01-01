@@ -34,17 +34,33 @@ object InnerTubeCookieManager {
         val savedName = prefs.getString(KEY_USER_NAME, null)
         val loggedIn = prefs.getBoolean(KEY_IS_LOGGED_IN, false)
 
-        if (!savedCookies.isNullOrBlank() && loggedIn) {
-            cookieString = savedCookies
-            userName = savedName ?: "YouTube Music Account"
-            isLoggedIn = true
-            InnerTubeEngine.cookie = savedCookies
-            Log.d(TAG, "Restored YouTube Music account session successfully!")
+        if (savedCookies.isNullOrBlank() || !loggedIn) return
+        if (!hasApiSid(savedCookies)) {
+            prefs.edit()
+                .remove(KEY_COOKIES)
+                .remove(KEY_USER_NAME)
+                .remove(KEY_IS_LOGGED_IN)
+                .apply()
+            cookieString = null
+            userName = null
+            isLoggedIn = false
+            InnerTubeEngine.cookie = null
+            Log.w(TAG, "Discarded a saved YouTube session without a signing cookie")
+            return
         }
+
+        cookieString = savedCookies
+        userName = savedName ?: "YouTube Music Account"
+        isLoggedIn = true
+        InnerTubeEngine.cookie = savedCookies
+        Log.d(TAG, "Restored YouTube Music account session successfully!")
     }
 
     fun saveSession(context: Context, cookies: String, name: String? = null) {
-        if (cookies.isBlank()) return
+        if (!hasApiSid(cookies)) {
+            Log.w(TAG, "Refusing to save a YouTube session without a signing cookie")
+            return
+        }
         prefs = context.applicationContext.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
 
         val cleanName = name?.takeIf { it.isNotBlank() && it != "null" && !it.equals("null", ignoreCase = true) }
@@ -75,6 +91,6 @@ object InnerTubeCookieManager {
     }
 
     fun hasApiSid(cookies: String): Boolean {
-        return cookies.contains("SAPISID=") || cookies.contains("APISID=") || cookies.contains("LOGIN_INFO=")
+        return InnerTubeEngine.hasSapisidCookie(cookies)
     }
 }

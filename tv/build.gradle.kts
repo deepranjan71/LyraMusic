@@ -143,7 +143,7 @@ dependencies {
     implementation("androidx.palette:palette-ktx:1.0.0")
     implementation("com.google.code.gson:gson:2.10.1")
     implementation("com.google.ai.client.generativeai:generativeai:0.9.0")
-    implementation("com.github.TeamNewPipe:NewPipeExtractor:v0.27.1")
+    implementation("com.github.TeamNewPipe:NewPipeExtractor:v0.27.2")
     implementation("sh.calvin.reorderable:reorderable:3.1.0")
     implementation("dev.chrisbanes.haze:haze:0.7.3")
 }

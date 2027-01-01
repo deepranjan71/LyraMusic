@@ -1,5 +1,6 @@
 package com.deep.musicplayer.automix
 
+import android.util.Log
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
@@ -10,6 +11,7 @@ import com.deep.musicplayer.LyricsRepository
 import com.deep.musicplayer.QueueManager
 import com.deep.musicplayer.SettingsManager
 import com.deep.musicplayer.Track
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -18,6 +20,26 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 object BestPartAutomixManager {
+    private data class CueCacheKey(
+        val trackId: String,
+        val title: String,
+        val artist: String,
+        val durationMs: Long,
+    )
+
+    private data class CachedCue(
+        val cueAndDuration: Pair<Long, Long>,
+        val expiresAtMs: Long,
+    )
+
+    private const val MAX_CACHED_CUES = 128
+    private const val RESOLVED_CUE_TTL_MS = 24 * 60 * 60 * 1000L
+    private const val FALLBACK_CUE_TTL_MS = 5 * 60 * 1000L
+
+    private val cueCache = object : LinkedHashMap<CueCacheKey, CachedCue>(16, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<CueCacheKey, CachedCue>?): Boolean =
+            size > MAX_CACHED_CUES
+    }
 
     /** Whether Best Part Automix mode is active. */
     var isBestPartAutomixActive by mutableStateOf(false)
@@ -83,15 +105,35 @@ object BestPartAutomixManager {
      * for [track] using InnerTube heatmap if available.
      */
     suspend fun getBestPartCueAndDuration(track: Track): Pair<Long, Long> = withContext(Dispatchers.IO) {
-        val lines: List<LrcLine> = runCatching {
+        val key = CueCacheKey(track.id, track.title, track.artist, track.durationMs)
+        val now = System.currentTimeMillis()
+        synchronized(cueCache) {
+            cueCache[key]?.takeIf { it.expiresAtMs > now }?.cueAndDuration
+        }?.let { return@withContext it }
+
+        val lines: List<LrcLine> = try {
             LyricsRepository.getSyncedLyrics(track.title, track.artist)
-        }.getOrDefault(emptyList())
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.w("BestPartAutomix", "Could not resolve lyrics for ${track.id}", e)
+            emptyList()
+        }
 
         val bestStart: BestPartStart = BestPartCalculator.resolveAndCalculate(track, lines)
         val startCueMs = (bestStart.startMs - PRE_LEAD_MS).coerceAtLeast(0L)
         val snippetDurationMs = calculateSnippetDuration(track, bestStart)
 
-        Pair(startCueMs, snippetDurationMs)
+        val cue = Pair(startCueMs, snippetDurationMs)
+        val ttl = if (bestStart.source == BestPartStart.Source.FALLBACK) {
+            FALLBACK_CUE_TTL_MS
+        } else {
+            RESOLVED_CUE_TTL_MS
+        }
+        synchronized(cueCache) {
+            cueCache[key] = CachedCue(cue, System.currentTimeMillis() + ttl)
+        }
+        cue
     }
 
     private fun calculateSnippetDuration(track: Track, bestStart: BestPartStart): Long {

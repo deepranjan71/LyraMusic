@@ -31,6 +31,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -51,6 +52,7 @@ import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.util.lerp
@@ -59,6 +61,7 @@ import com.deep.musicplayer.Track
 import dev.chrisbanes.haze.HazeState
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.launch
+import kotlin.math.roundToInt
 
 private val ACCESSORY_TITLE_SIZE = 13.sp
 private val ACCESSORY_TITLE_WEIGHT = FontWeight.W700
@@ -76,8 +79,6 @@ data class NavTab(
     val icon: ImageVector,
 )
 
-
-
 @Composable
 fun GlassTabBar(
     tabs: List<NavTab>,
@@ -90,10 +91,14 @@ fun GlassTabBar(
     contentAlpha: () -> Float = { 1f },
     glassEnabled: Boolean = true,
 ) {
+    if (tabs.isEmpty()) return
     val haptic = LocalHapticFeedback.current
     val density = LocalDensity.current
     val scope = rememberCoroutineScope()
     val selectedIndex = tabs.indexOfFirst { it.id == selectedId }.coerceAtLeast(0)
+    val latestTabs by rememberUpdatedState(tabs)
+    val latestOnSelect by rememberUpdatedState(onSelect)
+    val latestSelectedIndex by rememberUpdatedState(selectedIndex)
 
     val motion = remember { GlassPillMotion(scope, selectedIndex) }
     var hoveredIndex by remember { mutableIntStateOf(selectedIndex) }
@@ -119,8 +124,7 @@ fun GlassTabBar(
         val totalWidthPx = with(density) { this@BoxWithConstraints.maxWidth.toPx() }
         val tabWidthPx = totalWidthPx / tabs.size.coerceAtLeast(1)
         val tabWidthDp = this@BoxWithConstraints.maxWidth / tabs.size.coerceAtLeast(1)
-
-        val animatedLensX = with(density) { (motion.position * tabWidthPx).toDp() }
+        val latestTabWidthPx by rememberUpdatedState(tabWidthPx)
 
         Box(
             modifier = Modifier
@@ -128,38 +132,46 @@ fun GlassTabBar(
                 .graphicsLayer { alpha = contentAlpha() }
                 .pointerInput(tabs, totalWidthPx) {
                     detectTapGestures { offset ->
-                        val step = (offset.x / tabWidthPx).coerceIn(0f, tabs.lastIndex.toFloat())
-                        val idx = step.toInt().coerceIn(0, tabs.lastIndex)
+                        val currentTabs = latestTabs
+                        if (currentTabs.isEmpty()) return@detectTapGestures
+                        val step = (offset.x / latestTabWidthPx).coerceIn(0f, currentTabs.lastIndex.toFloat())
+                        val idx = step.toInt().coerceIn(0, currentTabs.lastIndex)
                         hoveredIndex = idx
                         haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                        onSelect(tabs[idx])
+                        latestOnSelect(currentTabs[idx])
                         motion.animateTo(idx)
                     }
                 }
                 .pointerInput(tabs, totalWidthPx) {
                     detectDragGestures(
                         onDragStart = { offset ->
-                            val step = (offset.x / tabWidthPx).coerceIn(0f, tabs.lastIndex.toFloat())
+                            val currentTabs = latestTabs
+                            if (currentTabs.isEmpty()) return@detectDragGestures
+                            val step = (offset.x / latestTabWidthPx).coerceIn(0f, currentTabs.lastIndex.toFloat())
                             motion.startDrag(step)
-                            val idx = step.toInt().coerceIn(0, tabs.lastIndex)
+                            val idx = step.toInt().coerceIn(0, currentTabs.lastIndex)
                             if (idx != hoveredIndex) {
                                 hoveredIndex = idx
                                 haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                             }
                         },
                         onDragEnd = {
-                            val finalIdx = hoveredIndex.coerceIn(0, tabs.lastIndex)
-                            onSelect(tabs[finalIdx])
+                            val currentTabs = latestTabs
+                            if (currentTabs.isEmpty()) return@detectDragGestures
+                            val finalIdx = hoveredIndex.coerceIn(0, currentTabs.lastIndex)
+                            latestOnSelect(currentTabs[finalIdx])
                             motion.release(finalIdx)
                         },
                         onDragCancel = {
-                            motion.release(selectedIndex)
+                            motion.release(latestSelectedIndex)
                         },
                         onDrag = { change, _ ->
                             change.consume()
-                            val currentStep = (change.position.x / tabWidthPx).coerceIn(0f, tabs.lastIndex.toFloat())
+                            val currentTabs = latestTabs
+                            if (currentTabs.isEmpty()) return@detectDragGestures
+                            val currentStep = (change.position.x / latestTabWidthPx).coerceIn(0f, currentTabs.lastIndex.toFloat())
                             motion.dragTo(currentStep)
-                            val newIdx = currentStep.toInt().coerceIn(0, tabs.lastIndex)
+                            val newIdx = currentStep.toInt().coerceIn(0, currentTabs.lastIndex)
                             if (newIdx != hoveredIndex) {
                                 hoveredIndex = newIdx
                                 haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
@@ -173,7 +185,12 @@ fun GlassTabBar(
                 accent = accent,
                 glassEnabled = glassEnabled,
                 modifier = Modifier
-                    .offset(x = animatedLensX + 4.dp, y = 4.dp)
+                    .offset {
+                        IntOffset(
+                            x = (motion.position * tabWidthPx + 4.dp.toPx()).roundToInt(),
+                            y = 4.dp.roundToPx()
+                        )
+                    }
                     .width((tabWidthDp - 8.dp).coerceAtLeast(10.dp))
                     .height((height - 8.dp).coerceAtLeast(10.dp))
             )
@@ -270,23 +287,26 @@ fun FoldingTabBar(
                 .fillMaxWidth()
                 .height(currentHeight)
         ) {
-            Box(
-                modifier = Modifier
-                    .align(Alignment.CenterStart)
-                    .graphicsLayer {
-                        alpha = foldPhase(f, 0.20f, 0.80f)
-                        scaleX = lerp(0.80f, 1f, f)
-                        scaleY = lerp(0.80f, 1f, f)
-                    }
-            ) {
-                DetachedTabButton(
-                    tab = homeTab,
-                    selected = selectedId == "ListenNow",
-                    haze = haze,
-                    accent = accent,
-                    size = currentHeight,
-                    onClick = { onSelect(homeTab); onUnfold() }
-                )
+            if (f > 0.15f) {
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.CenterStart)
+                        .graphicsLayer {
+                            alpha = foldPhase(f, 0.20f, 0.80f)
+                            scaleX = lerp(0.80f, 1f, f)
+                            scaleY = lerp(0.80f, 1f, f)
+                        }
+                ) {
+                    DetachedTabButton(
+                        tab = homeTab,
+                        selected = selectedId == "ListenNow",
+                        haze = haze,
+                        accent = accent,
+                        size = currentHeight,
+                        glassEnabled = glassEnabled,
+                        onClick = { onSelect(homeTab); onUnfold() }
+                    )
+                }
             }
 
             Box(
@@ -298,6 +318,7 @@ fun FoldingTabBar(
                     haze = haze,
                     accent = accent,
                     size = currentHeight,
+                    glassEnabled = glassEnabled,
                     onClick = { onSelect(searchTab) }
                 )
             }

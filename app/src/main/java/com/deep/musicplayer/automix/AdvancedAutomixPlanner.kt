@@ -142,7 +142,7 @@ class AdvancedAutomixPlanner(private val userMinFadeSec: Double = SettingsManage
     fun plan(a: TrackAnalysis, aSpeed: Double, b: TrackAnalysis, notBeforeSec: Double): TransitionPlan {
         val m = AutomixCompatibilityAnalyzer.bpmMatch(a.bpm * aSpeed, b.bpm)
         val score = AutomixCompatibilityAnalyzer.scoreTransition(a, b).totalScore
-        val bar = if (a.beatInterval > 0) a.beatInterval / aSpeed else (240.0 / (a.bpm * aSpeed))
+        val bar = if (a.beatInterval > 0) (a.beatInterval * 4.0) / aSpeed else (240.0 / (a.bpm * aSpeed))
         val keysMatch = isKeyCompatible(a.key, b.key)
         val bothSung = a.vocalProbability > 0.5 && b.vocalProbability > 0.5
         val tempoCompatible = abs(m.rate - 1.0) <= 0.0815

@@ -154,14 +154,8 @@ object LyricsRepository {
             if (System.currentTimeMillis() - missedAt < MISS_TTL_MS) return@withContext emptyList()
         }
 
-        // LRCLIB exact + search run at the same time (they used to run one after the other,
-        // so a miss could take 16+ seconds before KuGou was even tried).
-        val lrclib = coroutineScope {
-            val exact = async(Dispatchers.IO) { fetchFromLrcLibExact(cleanTitle, cleanArtist, durationSec) }
-            val search = async(Dispatchers.IO) { fetchFromLrcLibSearch(cleanTitle, cleanArtist, durationSec) }
-            exact.await().ifEmpty { search.await() }
-        }
-        val result = lrclib.ifEmpty { fetchFromKuGou(cleanTitle, cleanArtist) }
+        val rawLrc = MultiLyricsProvider.fetchBestLyrics(cleanTitle, cleanArtist, durationSec.toLong())
+        val result = if (!rawLrc.isNullOrBlank()) parseLrc(rawLrc) else emptyList()
 
         if (result.isNotEmpty()) {
             synchronized(memory) { memory[key] = result }
@@ -172,121 +166,9 @@ object LyricsRepository {
         result
     }
 
-    private fun fetchFromLrcLibExact(title: String, artist: String, durationSec: Int): List<LrcLine> {
-        return try {
-            val encodedTitle = URLEncoder.encode(title, "UTF-8")
-            val encodedArtist = URLEncoder.encode(artist, "UTF-8")
-            val durationParam = if (durationSec > 0) "&duration=$durationSec" else ""
-            val url = "https://lrclib.net/api/get?track_name=$encodedTitle&artist_name=$encodedArtist$durationParam"
-            val request = Request.Builder()
-                .url(url)
-                .addHeader("User-Agent", "LyraMusicPlayer/1.0")
-                .build()
-
-            client.newCall(request).execute().use { resp ->
-                val body = resp.body?.string().orEmpty()
-                if (resp.isSuccessful && body.isNotBlank()) {
-                    val json = JSONObject(body)
-                    val synced = json.optString("syncedLyrics")
-                    if (synced.isNotBlank()) return parseLrc(synced)
-                }
-            }
-            emptyList()
-        } catch (e: Exception) {
-            Log.w(TAG, "LrcLib exact search failed: ${e.message}")
-            emptyList()
-        }
-    }
-
     suspend fun getRawLrcContent(title: String, artist: String, durationSec: Int = 0): String? = withContext(Dispatchers.IO) {
         if (title.isBlank()) return@withContext null
         MultiLyricsProvider.fetchBestLyrics(title, artist, durationSec.toLong())
-    }
-
-    private fun fetchFromLrcLibSearch(title: String, artist: String, durationSec: Int): List<LrcLine> {
-        return try {
-            val query = "$title $artist".trim()
-            val encodedQuery = URLEncoder.encode(query, "UTF-8")
-            val url = "https://lrclib.net/api/search?q=$encodedQuery"
-            val request = Request.Builder()
-                .url(url)
-                .addHeader("User-Agent", "LyraMusicPlayer/1.0")
-                .build()
-
-            client.newCall(request).execute().use { resp ->
-                val body = resp.body?.string().orEmpty()
-                if (resp.isSuccessful && body.isNotBlank()) {
-                    val array = JSONArray(body)
-                    var bestSynced: String? = null
-                    var bestDiff = Double.MAX_VALUE
-                    for (i in 0 until array.length()) {
-                        val item = array.getJSONObject(i)
-                        val synced = item.optString("syncedLyrics")
-                        if (synced.isBlank()) continue
-                        // Prefer the result whose length is closest to the playing song.
-                        val diff = if (durationSec > 0 && item.has("duration")) {
-                            abs(item.optDouble("duration", 0.0) - durationSec)
-                        } else {
-                            i.toDouble()
-                        }
-                        if (diff < bestDiff) {
-                            bestDiff = diff
-                            bestSynced = synced
-                        }
-                    }
-                    bestSynced?.let { return parseLrc(it) }
-                }
-            }
-            emptyList()
-        } catch (e: Exception) {
-            Log.w(TAG, "LrcLib general search failed: ${e.message}")
-            emptyList()
-        }
-    }
-
-    private fun fetchFromKuGou(title: String, artist: String): List<LrcLine> {
-        return try {
-            val query = URLEncoder.encode("$title $artist".trim(), "UTF-8")
-            val searchUrl = "https://songsearch.kugou.com/song_search_v2?keyword=$query&page=1&pagesize=1"
-            val searchReq = Request.Builder()
-                .url(searchUrl)
-                .addHeader("User-Agent", "Mozilla/5.0")
-                .build()
-
-            var hash: String? = null
-            client.newCall(searchReq).execute().use { resp ->
-                val body = resp.body?.string().orEmpty()
-                if (resp.isSuccessful && body.isNotBlank()) {
-                    val lists = JSONObject(body).optJSONObject("data")?.optJSONArray("lists")
-                    if (lists != null && lists.length() > 0) {
-                        val first = lists.getJSONObject(0)
-                        hash = first.optString("HQFileHash").ifBlank { first.optString("FileHash") }
-                    }
-                }
-            }
-
-            if (!hash.isNullOrBlank()) {
-                val lyricsUrl = "https://wwwapi.kugou.com/yy/index.php?r=play/getdata&hash=$hash"
-                val lyricsReq = Request.Builder()
-                    .url(lyricsUrl)
-                    .addHeader("User-Agent", "Mozilla/5.0")
-                    .build()
-
-                client.newCall(lyricsReq).execute().use { resp ->
-                    val body = resp.body?.string().orEmpty()
-                    if (resp.isSuccessful && body.isNotBlank()) {
-                        val lyricsStr = JSONObject(body).optJSONObject("data")?.optString("lyrics")
-                        if (!lyricsStr.isNullOrBlank()) {
-                            return parseLrc(lyricsStr)
-                        }
-                    }
-                }
-            }
-            emptyList()
-        } catch (e: Exception) {
-            Log.w(TAG, "KuGou lyrics search failed: ${e.message}")
-            emptyList()
-        }
     }
 
     private fun cleanSearchTerm(term: String): String {

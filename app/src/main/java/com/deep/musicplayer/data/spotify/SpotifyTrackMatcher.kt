@@ -13,6 +13,7 @@ object SpotifyTrackMatcher {
 
     // In-memory cache: "spotify_<id>" -> resolved playable YouTube Track
     private val resolvedCache = ConcurrentHashMap<String, Track>()
+    private val ytToSpotifyId = ConcurrentHashMap<String, String>()
 
     // Keywords that indicate non-original versions unless the Spotify title itself contains them
     private val UNWANTED_TAGS = listOf(
@@ -56,6 +57,7 @@ object SpotifyTrackMatcher {
         )
 
         resolvedCache[track.id] = playable
+        ytToSpotifyId[playable.id] = track.id.removePrefix("spotify_").removePrefix("spotify:track:")
         Log.d(TAG, "Matched '${track.title}' -> YT ID '${playable.id}'")
         playable
     }
@@ -117,9 +119,14 @@ object SpotifyTrackMatcher {
 
     fun getResolvedTrack(spotifyId: String): Track? = resolvedCache[spotifyId]
 
+    fun getSpotifyIdForYouTubeId(ytTrackId: String): String? = ytToSpotifyId[ytTrackId]
+
     fun invalidate(spotifyId: String) {
         resolvedCache.remove(spotifyId)
     }
 
-    fun clearCache() = resolvedCache.clear()
+    fun clearCache() {
+        resolvedCache.clear()
+        ytToSpotifyId.clear()
+    }
 }

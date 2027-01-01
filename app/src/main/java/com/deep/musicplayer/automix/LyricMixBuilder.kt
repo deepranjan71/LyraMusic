@@ -158,9 +158,8 @@ object LyricMixBuilder {
         }
 
         Log.i(TAG, "DJ word links found for ${pair.size} of ${n * (n - 1)} ordered pairs")
-        Log.i(TAG, "Average alternatives per pair: %.1f".format(
-            candidateCounts.values.map { it.toDouble() }.average()
-        ))
+        val avgAlternatives = if (candidateCounts.isEmpty()) 0.0 else candidateCounts.values.average()
+        Log.i(TAG, "Average alternatives per pair: %.1f".format(avgAlternatives))
 
         // Gemini ranks only the best pivot per pair; cue times and final pivot
         // selection remain determined by the DJ lyric/beat planner.

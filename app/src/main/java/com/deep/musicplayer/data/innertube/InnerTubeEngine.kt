@@ -1,11 +1,15 @@
 package com.deep.musicplayer.data.innertube
 
+import android.net.Uri
 import android.util.Log
 import androidx.annotation.Keep
 import com.deep.musicplayer.Album
 import com.deep.musicplayer.BestPartCalculator
+import com.deep.musicplayer.ContentSanitizer
 import com.deep.musicplayer.Heatmap
+import com.deep.musicplayer.LyraHttpClient
 import com.deep.musicplayer.ResolvedStream
+import java.util.concurrent.ConcurrentHashMap
 import com.deep.musicplayer.SettingsManager
 import com.deep.musicplayer.Track
 import com.deep.musicplayer.YouTubeRepository
@@ -25,6 +29,8 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
 import org.json.JSONArray
 import org.json.JSONObject
+import org.schabi.newpipe.extractor.MediaFormat
+import org.schabi.newpipe.extractor.ServiceList
 import java.io.IOException
 import java.net.URLDecoder
 import java.security.MessageDigest
@@ -64,6 +70,7 @@ data class GenreChip(
 object InnerTubeEngine {
     private const val TAG = "InnerTubeEngine"
     private const val BASE_URL = "https://music.youtube.com/youtubei/v1/"
+    private const val MUSIC_ORIGIN = "https://music.youtube.com"
     private const val PUBLIC_KEY = "AIzaSyC9XL3ZjWddXya6X74dJoCTL-WEYFDNX30"
 
     @Volatile var visitorData: String? = null
@@ -72,37 +79,63 @@ object InnerTubeEngine {
     @Volatile var poTokenPlayer: String? = null
     @Volatile var cookie: String? = null
 
-    fun getSapisidHash(cookies: String, origin: String = "https://music.youtube.com"): String? {
-        val sapisid = cookies.substringAfter("SAPISID=", "").substringBefore(";").trim().ifEmpty {
-            cookies.substringAfter("__Secure-3PAPISID=", "").substringBefore(";").trim()
-        }
-        if (sapisid.isBlank()) return null
+    private fun cookieValue(cookies: String, name: String): String? =
+        cookies.split(";")
+            .map { it.trim() }
+            .firstOrNull { it.startsWith("$name=") }
+            ?.substringAfter("=")
+            ?.trim()
+            ?.takeIf { it.isNotBlank() }
+
+    fun hasSapisidCookie(cookies: String): Boolean =
+        listOf("SAPISID", "__Secure-3PAPISID", "__Secure-1PAPISID", "APISID")
+            .any { cookieValue(cookies, it) != null }
+
+    fun getSapisidHash(cookies: String, origin: String = MUSIC_ORIGIN): String? {
+        val sapisid = cookieValue(cookies, "SAPISID")
+        val p1 = cookieValue(cookies, "__Secure-1PAPISID")
+        val p3 = cookieValue(cookies, "__Secure-3PAPISID")
+        val apisid = cookieValue(cookies, "APISID")
+        val primary = sapisid ?: p3 ?: p1 ?: apisid ?: return null
+
         val timeSec = System.currentTimeMillis() / 1000
-        val payload = "$timeSec $sapisid $origin"
-        return try {
+        fun sha1(secret: String): String {
             val md = MessageDigest.getInstance("SHA-1")
-            val digest = md.digest(payload.toByteArray(Charsets.UTF_8))
-            val hex = digest.joinToString("") { "%02x".format(it) }
-            "SAPISIDHASH ${timeSec}_$hex"
-        } catch (e: Exception) {
+            val digest = md.digest("$timeSec $secret $origin".toByteArray(Charsets.UTF_8))
+            return digest.joinToString("") { "%02x".format(it) }
+        }
+
+        return try {
+            buildList {
+                add("SAPISIDHASH ${timeSec}_${sha1(primary)}")
+                p1?.let { add("SAPISID1PHASH ${timeSec}_${sha1(it)}") }
+                p3?.let { add("SAPISID3PHASH ${timeSec}_${sha1(it)}") }
+            }.joinToString(" ")
+        } catch (_: Exception) {
             null
         }
     }
 
-    private val client = OkHttpClient.Builder()
+    private val clientCooldownUntil = ConcurrentHashMap<String, Long>()
+    private const val RATE_LIMIT_COOLDOWN_MS = 60_000L
+
+    private val client = LyraHttpClient.base.newBuilder()
         .connectTimeout(6, TimeUnit.SECONDS)
         .readTimeout(8, TimeUnit.SECONDS)
         .callTimeout(10, TimeUnit.SECONDS)
-        // OkHttp defaults to 5 concurrent requests per host, which would queue our parallel home loads.
-        .dispatcher(Dispatcher().apply { maxRequests = 32; maxRequestsPerHost = 16 })
         .addInterceptor { chain ->
             val original = chain.request()
             val region = SettingsManager.contentRegion
-            val reqBuilder = chain.request().newBuilder()
-                .header("Origin", "https://music.youtube.com")
+            val isMusicHost = original.url.host.equals("music.youtube.com", ignoreCase = true)
+            val reqBuilder = original.newBuilder()
                 .header("X-Goog-Api-Format-Version", "1")
                 .header("Accept-Language", "en-$region,en;q=0.9")
 
+            if (isMusicHost) {
+                reqBuilder.header("Origin", "https://music.youtube.com")
+                reqBuilder.header("X-Origin", "https://music.youtube.com")
+                reqBuilder.header("Referer", "https://music.youtube.com/")
+            }
             if (original.header("User-Agent").isNullOrBlank()) {
                 reqBuilder.header(
                     "User-Agent",
@@ -110,11 +143,14 @@ object InnerTubeEngine {
                 )
             }
             visitorData?.takeIf { it.isNotBlank() }?.let { reqBuilder.header("X-Goog-Visitor-Id", it) }
-            cookie?.takeIf { it.isNotBlank() }?.let { cookieStr ->
-                reqBuilder.header("Cookie", cookieStr)
-                reqBuilder.header("X-Goog-AuthUser", "0")
-                getSapisidHash(cookieStr)?.let { authHeader ->
-                    reqBuilder.header("Authorization", authHeader)
+            if (isMusicHost) {
+                cookie?.takeIf { it.isNotBlank() }?.let { cookieStr ->
+                    reqBuilder.header("Cookie", cookieStr)
+                    reqBuilder.header("Origin", MUSIC_ORIGIN)
+                    reqBuilder.header("X-Goog-AuthUser", "0")
+                    getSapisidHash(cookieStr, MUSIC_ORIGIN)?.let { authHeader ->
+                        reqBuilder.header("Authorization", authHeader)
+                    }
                 }
             }
             poToken?.takeIf { it.isNotBlank() }?.let { reqBuilder.header("X-Youtube-Identity-Token", it) }
@@ -145,9 +181,9 @@ object InnerTubeEngine {
             }
             "IOS" -> {
                 clientObj.put("clientName", "IOS")
-                clientObj.put("clientVersion", "19.29.1")
-                clientObj.put("osName", "iOS")
-                clientObj.put("osVersion", "17.5.1.21F90")
+                clientObj.put("clientVersion", "20.10.4")
+                clientObj.put("osName", "iPhone")
+                clientObj.put("osVersion", "18.3.2.22D82")
                 clientObj.put("deviceModel", "iPhone16,2")
             }
             "WEB" -> {
@@ -159,11 +195,11 @@ object InnerTubeEngine {
             }
             "ANDROID_VR" -> {
                 clientObj.put("clientName", "ANDROID_VR")
-                clientObj.put("clientVersion", "1.52.17")
-                clientObj.put("deviceModel", "Oculus Quest 2")
+                clientObj.put("clientVersion", "1.61.48")
+                clientObj.put("deviceModel", "Quest 3")
                 clientObj.put("osName", "Android")
-                clientObj.put("osVersion", "10")
-                clientObj.put("androidSdkVersion", 29)
+                clientObj.put("osVersion", "12L")
+                clientObj.put("androidSdkVersion", 32)
             }
             "ANDROID" -> {
                 clientObj.put("clientName", "ANDROID")
@@ -185,7 +221,7 @@ object InnerTubeEngine {
             }
             else -> {
                 clientObj.put("clientName", "WEB_REMIX")
-                clientObj.put("clientVersion", "1.20241118.01.00")
+                clientObj.put("clientVersion", "1.20260301.01.00")
                 clientObj.put("osName", "Windows")
                 clientObj.put("osVersion", "10.0")
             }
@@ -198,7 +234,11 @@ object InnerTubeEngine {
         return JSONObject().apply { put("client", clientObj) }
     }
 
-    suspend fun resolveStreamUrl(videoId: String, clientName: String = "IOS"): ResolvedStream? = withContext(Dispatchers.IO) {
+    suspend fun resolveStreamUrl(videoId: String, clientName: String = "ANDROID_VR"): ResolvedStream? = withContext(Dispatchers.IO) {
+        val clientKey = clientName.uppercase(Locale.ROOT)
+        if ((clientCooldownUntil[clientKey] ?: 0L) > System.currentTimeMillis()) {
+            return@withContext null
+        }
         try {
             val endpoint = "https://www.youtube.com/youtubei/v1/player?key=$PUBLIC_KEY"
             val body = JSONObject().apply {
@@ -216,8 +256,8 @@ object InnerTubeEngine {
 
             val ua = when (clientName.uppercase()) {
                 "ANDROID_MUSIC" -> "com.google.android.apps.youtube.music/7.16.53 (Linux; U; Android 14)"
-                "IOS" -> "com.google.ios.youtube/19.29.1 (iPhone; CPU iPhone OS 17_5_1 like Mac OS X)"
-                "ANDROID_VR" -> "com.google.android.apps.youtube.vr.oculus/1.52.17 (Linux; U; Android 10; Quest 2)"
+                "IOS" -> "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)"
+                "ANDROID_VR" -> "com.google.android.apps.youtube.vr.oculus/1.61.48 (Linux; U; Android 12L; Quest 3)"
                 "ANDROID" -> "com.google.android.youtube/19.29.37 (Linux; U; Android 14)"
                 "WEB_REMIX" -> "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
                 "TVHTML5_SIMPLY_EMBEDDED_PLAYER" -> "Mozilla/5.0 (SMART-TV; Linux; Tizen 6.0) AppleWebKit/537.36 (KHTML, like Gecko) SamsungBrowser/4.0 Chrome/84.0.4147.105 TV Safari/537.36"
@@ -232,6 +272,11 @@ object InnerTubeEngine {
                 .build()
 
             client.newCall(request).await().use { response ->
+                if (response.code == 429) {
+                    clientCooldownUntil[clientKey] = System.currentTimeMillis() + RATE_LIMIT_COOLDOWN_MS
+                    Log.w(TAG, "$clientName hit HTTP 429; cooling down for ${RATE_LIMIT_COOLDOWN_MS / 1000}s")
+                    return@use null
+                }
                 if (!response.isSuccessful) {
                     Log.w(TAG, "$clientName player request for $videoId returned HTTP ${response.code}")
                     return@use null
@@ -263,23 +308,9 @@ object InnerTubeEngine {
                 for (i in 0 until allFormats.length()) {
                     val fmt = allFormats.getJSONObject(i)
                     val mimeType = fmt.optString("mimeType")
-                    var url = fmt.optString("url")
-
-                    if (url.isBlank()) {
-                        val cipher = fmt.optString("cipher").ifBlank { fmt.optString("signatureCipher") }
-                        if (cipher.isNotBlank()) {
-                            val params = cipher.split("&").associate {
-                                val pair = it.split("=", limit = 2)
-                                (pair.getOrNull(0) ?: "") to (pair.getOrNull(1) ?: "")
-                            }
-                            val rawUrl = URLDecoder.decode(params["url"].orEmpty(), "UTF-8")
-                            val sig = URLDecoder.decode(params["s"].orEmpty(), "UTF-8")
-                            val sigParam = params["sp"] ?: "sig"
-                            if (rawUrl.isNotBlank()) {
-                                url = if (sig.isNotBlank()) "$rawUrl&$sigParam=$sig" else rawUrl
-                            }
-                        }
-                    }
+                    val url = fmt.optString("url")
+                    // Skip encrypted signatureCipher entries; sending raw `s` fails with HTTP 403.
+                    if (url.isBlank()) continue
 
                     val bitrate = fmt.optInt("bitrate", 0)
 
@@ -321,113 +352,246 @@ object InnerTubeEngine {
         }
     }
 
-    suspend fun resolveVideoStreamUrl(videoId: String, clientName: String = "TVHTML5_SIMPLY_EMBEDDED_PLAYER"): ResolvedStream? = withContext(Dispatchers.IO) {
+    private val cleanVideoClient = LyraHttpClient.base.newBuilder()
+        .connectTimeout(8, TimeUnit.SECONDS)
+        .readTimeout(10, TimeUnit.SECONDS)
+        .callTimeout(12, TimeUnit.SECONDS)
+        .followRedirects(true)
+        .build()
+
+    private fun buildCleanVideoContext(clientName: String): JSONObject {
+        val clientObj = JSONObject()
+        val root = JSONObject()
+        when (clientName.uppercase()) {
+            "ANDROID_VR" -> {
+                clientObj.put("clientName", "ANDROID_VR")
+                clientObj.put("clientVersion", "1.61.48")
+                clientObj.put("deviceMake", "Oculus")
+                clientObj.put("deviceModel", "Quest 3")
+                clientObj.put("osName", "Android")
+                clientObj.put("osVersion", "12L")
+                clientObj.put("androidSdkVersion", 32)
+            }
+            "TVHTML5_SIMPLY_EMBEDDED_PLAYER" -> {
+                clientObj.put("clientName", "TVHTML5_SIMPLY_EMBEDDED_PLAYER")
+                clientObj.put("clientVersion", "2.0")
+                clientObj.put("clientScreen", "EMBED")
+                root.put("thirdParty", JSONObject().put("embedUrl", "https://www.youtube.com/"))
+            }
+            "IOS" -> {
+                clientObj.put("clientName", "IOS")
+                clientObj.put("clientVersion", "20.10.4")
+                clientObj.put("deviceMake", "Apple")
+                clientObj.put("deviceModel", "iPhone16,2")
+                clientObj.put("osName", "iPhone")
+                clientObj.put("osVersion", "18.3.2.22D82")
+            }
+            else -> {
+                clientObj.put("clientName", "WEB")
+                clientObj.put("clientVersion", "2.20260301.00.00")
+                clientObj.put("platform", "DESKTOP")
+            }
+        }
+        clientObj.put("hl", "en")
+        clientObj.put("gl", SettingsManager.contentRegion)
+        root.put("client", clientObj)
+        return root
+    }
+
+    private suspend fun postCleanYouTubeJson(url: String, body: JSONObject, ua: String): JSONObject? =
+        withContext(Dispatchers.IO) {
+            try {
+                val request = Request.Builder()
+                    .url(url)
+                    .post(body.toString().toRequestBody("application/json".toMediaType()))
+                    .header("User-Agent", ua)
+                    .header("Content-Type", "application/json")
+                    .build()
+                cleanVideoClient.newCall(request).await().use { resp ->
+                    if (!resp.isSuccessful) {
+                        Log.w(TAG, "YouTube POST HTTP ${resp.code} for $url")
+                        return@use null
+                    }
+                    val s = resp.body?.string().orEmpty()
+                    if (s.isNotBlank()) JSONObject(s) else null
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.w(TAG, "Clean YouTube POST error: ${e.message}")
+                null
+            }
+        }
+
+    suspend fun resolveVideoStreamUrl(
+        videoId: String,
+        clientName: String = "ANDROID_VR",
+        maxHeight: Int = 720,
+    ): ResolvedStream? = resolveVideoStreamCandidates(videoId, clientName, maxHeight).firstOrNull()
+
+    suspend fun resolveVideoStreamCandidates(
+        videoId: String,
+        clientName: String = "ANDROID_VR",
+        maxHeight: Int = 720,
+    ): List<ResolvedStream> = withContext(Dispatchers.IO) {
         try {
-            val endpoint = "https://www.youtube.com/youtubei/v1/player?key=$PUBLIC_KEY"
+            val ua = when (clientName.uppercase()) {
+                "ANDROID_VR" -> "com.google.android.apps.youtube.vr.oculus/1.61.48 (Linux; U; Android 12L; Quest 3)"
+                "IOS" -> "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)"
+                "TVHTML5_SIMPLY_EMBEDDED_PLAYER" -> "Mozilla/5.0 (ChromiumStylePlatform) Cobalt/Version"
+                else -> "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
+            }
+
             val body = JSONObject().apply {
-                put("context", buildClientContextFor(clientName))
+                put("context", buildCleanVideoContext(clientName))
                 put("videoId", videoId)
                 put("racyCheckOk", true)
                 put("contentCheckOk", true)
             }
 
-            val ua = when (clientName.uppercase()) {
-                "TVHTML5_SIMPLY_EMBEDDED_PLAYER" -> "Mozilla/5.0 (SMART-TV; Linux; Tizen 6.0) AppleWebKit/537.36 (KHTML, like Gecko) SamsungBrowser/4.0 Chrome/84.0.4147.105 TV Safari/537.36"
-                "ANDROID" -> "com.google.android.youtube/19.29.37 (Linux; U; Android 14)"
-                else -> "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
+            val json = postCleanYouTubeJson(
+                url = "https://www.youtube.com/youtubei/v1/player?key=$PUBLIC_KEY&prettyPrint=false",
+                body = body,
+                ua = ua,
+            ) ?: return@withContext emptyList()
+
+            val streamingData = json.optJSONObject("streamingData") ?: return@withContext emptyList()
+            val rawCandidates = mutableListOf<Pair<Int, ResolvedStream>>()
+
+            // Priority 1: Muxed `formats` (e.g., itag 18 MP4) — rarely triggers YouTube's 403 PoToken wall
+            streamingData.optJSONArray("formats")?.let { arr ->
+                for (i in 0 until arr.length()) {
+                    val fmt = arr.getJSONObject(i)
+                    val mime = fmt.optString("mimeType")
+                    val url = fmt.optString("url")
+                    if (!mime.startsWith("video/mp4") || url.isBlank()) continue
+                    rawCandidates += 300 to ResolvedStream(
+                        url = url,
+                        clientName = "$clientName-muxed",
+                        headers = mapOf("User-Agent" to ua),
+                        expiresAtMs = parseExpiry(url),
+                        label = mime.substringBefore(";"),
+                    )
+                }
             }
 
-            val request = Request.Builder()
-                .url(endpoint)
-                .post(body.toString().toRequestBody("application/json".toMediaType()))
+            // Priority 2: HLS Manifest (common on IOS client; requires media3-exoplayer-hls)
+            val hlsUrl = streamingData.optString("hlsManifestUrl")
+            if (hlsUrl.isNotBlank()) {
+                rawCandidates += 200 to ResolvedStream(
+                    url = hlsUrl,
+                    clientName = "$clientName-hls",
+                    headers = mapOf("User-Agent" to ua),
+                    expiresAtMs = parseExpiry(hlsUrl),
+                    label = "application/x-mpegURL",
+                )
+            }
+
+            // Priority 3: Adaptive H.264 MP4 fallback
+            streamingData.optJSONArray("adaptiveFormats")?.let { arr ->
+                var bestAdaptive: ResolvedStream? = null
+                var bestScore = Long.MIN_VALUE
+                for (i in 0 until arr.length()) {
+                    val fmt = arr.getJSONObject(i)
+                    val mime = fmt.optString("mimeType")
+                    val url = fmt.optString("url")
+                    if (!mime.startsWith("video/mp4") || url.isBlank()) continue
+                    if (!mime.contains("avc1", ignoreCase = true)) continue
+                    val height = fmt.optInt("height", 0)
+                    val score = when {
+                        height in 1..maxHeight -> 300_000L + height
+                        height in (maxHeight + 1)..1080 -> 150_000L - height
+                        else -> 50_000L
+                    }
+                    if (score > bestScore) {
+                        bestScore = score
+                        bestAdaptive = ResolvedStream(
+                            url = url,
+                            clientName = "$clientName-dash",
+                            headers = mapOf("User-Agent" to ua),
+                            expiresAtMs = parseExpiry(url),
+                            label = mime.substringBefore(";"),
+                            height = height,
+                        )
+                    }
+                }
+                if (bestAdaptive != null) rawCandidates += 100 to bestAdaptive
+            }
+
+            // Probe with GET Range: bytes=0-1 so 403 URLs are dropped immediately before ExoPlayer tries them
+            val verified = mutableListOf<ResolvedStream>()
+            for ((_, stream) in rawCandidates.sortedByDescending { it.first }) {
+                val isHls = stream.label == "application/x-mpegURL" || stream.url.contains(".m3u8")
+                if (probeVideoUrl(stream.url, ua, isHls)) {
+                    verified += stream
+                    if (verified.size >= 2) break
+                }
+            }
+            verified
+        } catch (e: Exception) {
+            Log.w(TAG, "resolveVideoStreamCandidates($clientName) error for $videoId: ${e.message}")
+            emptyList()
+        }
+    }
+
+    /**
+     * Probes ~75% into the media file instead of byte 0 so 60s-capped (tokenless ANDROID_VR/IOS)
+     * streams fail immediately with HTTP 403 instead of playing 1 minute and freezing.
+     */
+    private fun probeVideoUrlPastCutoff(url: String, ua: String, isHls: Boolean): Boolean {
+        if (isHls) return probeVideoUrl(url, ua, isHls = true)
+
+        val clen = runCatching {
+            Uri.parse(url).getQueryParameter("clen")?.toLongOrNull()
+        }.getOrNull()
+
+        // Probe at 75% of file length (or byte 2.5 MB if clen missing) to cross GVS's ~60s free window
+        val probeStart = when {
+            clen != null && clen > 1_500_000L -> (clen * 3L) / 4L
+            else -> 2_500_000L
+        }
+        val probeEnd = probeStart + 1_023L
+
+        return runCatching {
+            val req = Request.Builder()
+                .url(url)
+                .get()
                 .header("User-Agent", ua)
-                .header("Content-Type", "application/json")
+                .header("Range", "bytes=$probeStart-$probeEnd")
+                .header("Accept-Encoding", "identity")
                 .build()
 
-            client.newCall(request).await().use { response ->
-                if (!response.isSuccessful) return@use null
-                val responseBody = response.body?.string().orEmpty()
-                if (responseBody.isBlank()) return@use null
-                val json = JSONObject(responseBody)
-                val streamingData = json.optJSONObject("streamingData") ?: return@use null
-
-                val allFormats = JSONArray()
-                val legacy = streamingData.optJSONArray("formats")
-                if (legacy != null) {
-                    for (i in 0 until legacy.length()) allFormats.put(legacy.getJSONObject(i))
+            cleanVideoClient.newCall(req).execute().use { resp ->
+                // If clen was absent and the file is smaller than 2.5 MB, fall back to a head probe.
+                if (clen == null && resp.code == 416) {
+                    return probeVideoUrl(url, ua, isHls = false)
                 }
-                val adaptive = streamingData.optJSONArray("adaptiveFormats")
-                if (adaptive != null) {
-                    for (i in 0 until adaptive.length()) allFormats.put(adaptive.getJSONObject(i))
+                val ok = resp.code == 206 || resp.code == 200
+                if (!ok) {
+                    Log.w("InnerTubeVideo", "Deep-range probe rejected (HTTP ${resp.code}) at byte $probeStart")
                 }
-
-                if (allFormats.length() == 0) return@use null
-
-                var bestUrl: String? = null
-                var bestMimeType: String? = null
-                var bestScore = Long.MIN_VALUE
-
-                for (i in 0 until allFormats.length()) {
-                    val fmt = allFormats.getJSONObject(i)
-                    val mimeType = fmt.optString("mimeType")
-                    val codecs = mimeType.substringAfter("codecs=\"", "").substringBefore("\"")
-                    val height = fmt.optInt("height", 0)
-                    var url = fmt.optString("url")
-
-                    if (url.isBlank()) {
-                        val cipher = fmt.optString("cipher").ifBlank { fmt.optString("signatureCipher") }
-                        if (cipher.isNotBlank()) {
-                            val params = cipher.split("&").associate {
-                                val pair = it.split("=", limit = 2)
-                                (pair.getOrNull(0) ?: "") to (pair.getOrNull(1) ?: "")
-                            }
-                            val rawUrl = URLDecoder.decode(params["url"].orEmpty(), "UTF-8")
-                            val signature = URLDecoder.decode(
-                                (params["sig"] ?: params["signature"]).orEmpty(),
-                                "UTF-8",
-                            )
-                            val encryptedSignature = URLDecoder.decode(params["s"].orEmpty(), "UTF-8")
-                            val sigParam = params["sp"] ?: "sig"
-                            if (rawUrl.isNotBlank() && signature.isNotBlank()) {
-                                url = "$rawUrl&$sigParam=$signature"
-                            } else if (rawUrl.isNotBlank() && encryptedSignature.isBlank()) {
-                                url = rawUrl
-                            }
-                        }
-                    }
-
-                    if (url.isNotBlank() && mimeType.startsWith("video/")) {
-                        val codecScore = when {
-                            codecs.contains("avc1", ignoreCase = true) -> 2
-                            codecs.contains("vp9", ignoreCase = true) ||
-                                codecs.contains("av01", ignoreCase = true) -> 0
-                            else -> 1
-                        }
-                        val containerScore = if (mimeType.startsWith("video/mp4")) 1 else 0
-                        val score = codecScore * 1_000_000_000L +
-                            containerScore * 100_000_000L +
-                            height * 100_000L +
-                            fmt.optInt("bitrate", 0)
-                        if (score > bestScore) {
-                            bestScore = score
-                            bestUrl = url
-                            bestMimeType = mimeType
-                        }
-                    }
-                }
-
-                if (bestUrl != null) {
-                    ResolvedStream(
-                        url = bestUrl,
-                        clientName = clientName,
-                        headers = mapOf("User-Agent" to ua),
-                        expiresAtMs = parseExpiry(bestUrl),
-                        label = bestMimeType?.substringBefore(";")
-                    )
-                } else null
+                ok
             }
-        } catch (_: Exception) {
-            null
+        }.getOrDefault(false)
+    }
+
+    private fun probeVideoUrl(url: String, ua: String, isHls: Boolean): Boolean {
+        return try {
+            val reqBuilder = Request.Builder()
+                .url(url)
+                .get()
+                .header("User-Agent", ua)
+            if (!isHls) {
+                reqBuilder.header("Range", "bytes=0-1")
+            }
+            cleanVideoClient.newCall(reqBuilder.build()).execute().use { resp ->
+                val ok = resp.code in 200..299 || resp.code == 206
+                if (!ok) Log.w(TAG, "Probe rejected HTTP ${resp.code} for ${url.take(65)}")
+                ok
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "Probe failed: ${e.message}")
+            false
         }
     }
 
@@ -579,11 +743,15 @@ object InnerTubeEngine {
 
     private suspend fun searchYouTubeRaw(query: String, params: String?): JSONObject? {
         val body = JSONObject().apply {
-            put("context", buildClientContextFor("WEB"))
+            put("context", buildCleanVideoContext("WEB"))
             put("query", query)
             if (!params.isNullOrBlank()) put("params", params)
         }
-        return postJsonUrl("https://www.youtube.com/youtubei/v1/search?key=$PUBLIC_KEY", body)
+        return postCleanYouTubeJson(
+            url = "https://www.youtube.com/youtubei/v1/search?key=$PUBLIC_KEY&prettyPrint=false",
+            body = body,
+            ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36"
+        )
     }
 
     private suspend fun searchContinuationRaw(continuation: String): JSONObject? =
@@ -667,20 +835,41 @@ object InnerTubeEngine {
     /** Fetch logged-in user's real Google/YouTube account display name. */
     suspend fun fetchAccountName(): String? = withContext(Dispatchers.IO) {
         try {
-            val root = browseRaw("FEmusic_library_landing") ?: browseRaw("FEmusic_liked_playlists") ?: browseRaw("FEmusic_account")
-            val header = root?.optJSONObject("header")?.optJSONObject("musicHeaderRenderer")
-            val runs = header?.optJSONObject("title")?.optJSONArray("runs")
-            val name = runs?.optJSONObject(0)?.optString("text")?.takeIf { it.isNotBlank() && !it.equals("null", ignoreCase = true) }
-            if (name != null) return@withContext name
-
-            val accountMenu = root?.optJSONObject("accountMenu")
-            val menuHeader = accountMenu?.optJSONObject("accountHeaderRenderer")
-            val menuName = menuHeader?.optJSONObject("accountName")?.optJSONArray("runs")?.optJSONObject(0)?.optString("text")
-                ?.takeIf { it.isNotBlank() && !it.equals("null", ignoreCase = true) }
-            menuName
+            val body = JSONObject().apply {
+                put("context", buildClientContext())
+                put("deviceTheme", "DEVICE_THEME_SUPPORTED")
+                put("userInterfaceTheme", "USER_INTERFACE_THEME_DARK")
+            }
+            val root = postJson("account/account_menu", body) ?: return@withContext null
+            findAccountName(root)
         } catch (e: Exception) {
+            Log.w(TAG, "fetchAccountName error: ${e.message}")
             null
         }
+    }
+
+    private fun findAccountName(node: Any?): String? {
+        when (node) {
+            is JSONObject -> {
+                val header = node.optJSONObject("activeAccountHeaderRenderer")
+                    ?: node.optJSONObject("accountHeaderRenderer")
+                if (header != null) {
+                    val name = header.optJSONObject("accountName")
+                        ?.optJSONArray("runs")?.optJSONObject(0)?.optString("text")
+                        ?.takeIf { it.isNotBlank() && !it.equals("null", ignoreCase = true) }
+                    if (name != null) return name
+                }
+                node.keys().forEach { key ->
+                    findAccountName(node.opt(key))?.let { return it }
+                }
+            }
+            is JSONArray -> {
+                for (i in 0 until node.length()) {
+                    findAccountName(node.opt(i))?.let { return it }
+                }
+            }
+        }
+        return null
     }
 
     /** Fetches real-time YouTube Music Radio songs generated for a given track/videoId. */
@@ -900,12 +1089,12 @@ object InnerTubeEngine {
         return searchCleanSongs(query)
     }
 
-    suspend fun searchVideos(query: String, maxPages: Int = 3): List<Track> {
+    suspend fun searchVideos(query: String, maxPages: Int = 1): List<Track> {
         if (query.isBlank()) return emptyList()
-
         return withContext(Dispatchers.IO) {
             val results = linkedMapOf<String, Track>()
-            var root = searchYouTubeRaw(query, "EgIQAQ%3D%3D")
+            // FIX: raw base64 "EgIQAQ==" (NOT URL-encoded "EgIQAQ%3D%3D") inside JSON body
+            var root = searchYouTubeRaw(query, "EgIQAQ==") ?: searchYouTubeRaw(query, null)
                 ?: return@withContext emptyList()
             var pages = 0
 
@@ -917,30 +1106,279 @@ object InnerTubeEngine {
                 if (token.isNullOrBlank() || ++pages >= maxPages) break
                 root = searchYouTubeContinuationRaw(token) ?: break
             }
-
-            if (results.isEmpty()) {
-                root = searchYouTubeRaw(query, null) ?: return@withContext emptyList()
-                withContext(Dispatchers.Default) {
-                    walkVideoSearchResults(root) { track -> results.putIfAbsent(track.id, track) }
-                }
-            }
             results.values.toList()
         }
     }
 
-    private suspend fun searchYouTubeContinuationRaw(continuation: String): JSONObject? =
-        postJsonUrl(
-            "https://www.youtube.com/youtubei/v1/search?key=$PUBLIC_KEY",
-            JSONObject().apply {
-                put("context", buildClientContextFor("WEB"))
-                put("continuation", continuation)
-            }
+    private suspend fun searchYouTubeContinuationRaw(continuation: String): JSONObject? {
+        val body = JSONObject().apply {
+            put("context", buildCleanVideoContext("WEB"))
+            put("continuation", continuation)
+        }
+        return postCleanYouTubeJson(
+            url = "https://www.youtube.com/youtubei/v1/search?key=$PUBLIC_KEY&prettyPrint=false",
+            body = body,
+            ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36"
         )
+    }
+
+    private val NON_MV_TITLE_REGEX = Regex("""(?i)\b(lyric|lyrics|audio|visualizer|full\s+album|live|reaction|instrumental|karaoke|cover|remix|slowed|reverb|podcast|behind\s+the\s+scenes|making\s+of|teaser|trailer)\b""")
+    private val LIKELY_MV_TITLE_REGEX = Regex("""(?i)\b(official\s+music\s+video|official\s+video|music\s+video|m/?v)\b""")
+
+    /**
+     * Finds the best genuine Official Music Video ID on YouTube for any track
+     * (used when the user enables Video Mode on an ATV audio track or Spotify track).
+     */
+    suspend fun findOfficialMusicVideoId(
+        cleanTitle: String,
+        primaryArtist: String,
+    ): String? = withContext(Dispatchers.IO) {
+        if (cleanTitle.isBlank()) return@withContext null
+
+        val query = buildString {
+            append(cleanTitle)
+            if (primaryArtist.isNotBlank()) {
+                append(" ")
+                append(primaryArtist)
+            }
+            append(" official music video")
+        }
+
+        val body = JSONObject().apply {
+            put("context", buildCleanVideoContext("WEB"))
+            put("query", query)
+        }
+
+        val root = postCleanYouTubeJson(
+            url = "https://www.youtube.com/youtubei/v1/search?key=$PUBLIC_KEY&prettyPrint=false",
+            body = body,
+            ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36",
+        ) ?: return@withContext null
+
+        val candidates = mutableListOf<Pair<Int, String>>()
+        collectVideoSearchHits(root, cleanTitle, primaryArtist, candidates)
+
+        candidates
+            .distinctBy { it.second }
+            .maxByOrNull { it.first }
+            ?.second
+    }
+
+    private fun collectVideoSearchHits(
+        node: Any?,
+        targetTitle: String,
+        targetArtist: String,
+        out: MutableList<Pair<Int, String>>,
+    ) {
+        if (out.size >= 16) return
+        when (node) {
+            is JSONObject -> {
+                val renderer = node.optJSONObject("videoRenderer")
+                    ?: node.optJSONObject("compactVideoRenderer")
+                if (renderer != null) {
+                    val vid = renderer.optString("videoId")
+                    if (vid.length == 11) {
+                        val title = renderer.optJSONObject("title")?.let { t ->
+                            t.optString("simpleText").ifBlank {
+                                t.optJSONArray("runs")?.optJSONObject(0)?.optString("text").orEmpty()
+                            }
+                        }.orEmpty()
+
+                        val channel = renderer.optJSONObject("ownerText")
+                            ?.optJSONArray("runs")?.optJSONObject(0)?.optString("text").orEmpty()
+
+                        val score = scoreMusicVideoHit(title, channel, targetTitle, targetArtist)
+                        if (score > 0) {
+                            out += score to vid
+                        }
+                    }
+                }
+                node.keys().forEach { k -> collectVideoSearchHits(node.opt(k), targetTitle, targetArtist, out) }
+            }
+            is JSONArray -> {
+                for (i in 0 until node.length()) {
+                    collectVideoSearchHits(node.opt(i), targetTitle, targetArtist, out)
+                }
+            }
+        }
+    }
+
+    private fun scoreMusicVideoHit(
+        title: String,
+        channel: String,
+        targetTitle: String,
+        targetArtist: String,
+    ): Int {
+        val cleanT = title.lowercase(Locale.ROOT)
+        val cleanC = channel.lowercase(Locale.ROOT)
+        val targetT = targetTitle.lowercase(Locale.ROOT).trim()
+        val primaryA = targetArtist.lowercase(Locale.ROOT)
+            .split("&", ",", "ft.", "feat.", "with").firstOrNull()?.trim().orEmpty()
+
+        // 1. MUST match primary artist in title or channel name
+        val artistMatched = primaryA.isBlank() || cleanT.contains(primaryA) || cleanC.contains(primaryA) ||
+                (primaryA.length >= 3 && (cleanT.contains(primaryA.take(4)) || cleanC.contains(primaryA.take(4))))
+
+        // 2. MUST match song title
+        val titleWords = targetT.split(Regex("""\s+""")).filter { it.length >= 2 }
+        val titleMatched = titleWords.isEmpty() || titleWords.any { cleanT.contains(it) }
+        if (!titleMatched) return -1
+
+        // 3. Reject topic channels & non-MV junk
+        if (cleanC.endsWith(" - topic")) return -1
+        if (NON_MV_TITLE_REGEX.containsMatchIn(title)) return -1
+
+        // 4. Calculate relevance & quality score
+        var score = if (artistMatched) 100 else 45
+        if (cleanC.contains("vevo")) score += 50
+        if (cleanC.contains("t-series") || cleanC.contains("sony music") || cleanC.contains("zee music") || cleanC.contains("yrf")) score += 25
+        if (primaryA.isNotBlank() && cleanC.contains(primaryA)) score += 30
+        if (LIKELY_MV_TITLE_REGEX.containsMatchIn(title)) score += 40
+        if (cleanT.contains("official video") || cleanT.contains("official music video")) score += 30
+        return score
+    }
+
+    /**
+     * Extracts ALL credited artists from a YouTube Music `runs` array
+     * (e.g., "Khan & Noor & Yaani Karnawat") instead of stopping at the first run.
+     */
+    fun extractAllArtistsFromRuns(runs: JSONArray?): String {
+        if (runs == null || runs.length() == 0) return ""
+
+        val linkedArtists = mutableListOf<String>()
+        for (i in 0 until runs.length()) {
+            val run = runs.optJSONObject(i) ?: continue
+            val text = run.optString("text").trim()
+            if (text.isBlank()) continue
+
+            val browseEndpoint = run.optJSONObject("navigationEndpoint")?.optJSONObject("browseEndpoint")
+            val browseId = browseEndpoint?.optString("browseId").orEmpty()
+            val pageType = browseEndpoint
+                ?.optJSONObject("browseEndpointContextSupportedConfigs")
+                ?.optJSONObject("browseEndpointContextMusicConfig")
+                ?.optString("pageType")
+                .orEmpty()
+
+            val isArtist = pageType == "MUSIC_PAGE_TYPE_ARTIST" ||
+                pageType == "MUSIC_PAGE_TYPE_USER_CHANNEL" ||
+                browseId.startsWith("UC")
+
+            if (isArtist) {
+                linkedArtists.add(text.removeSuffix(" - Topic").trim())
+            }
+        }
+
+        val segments = mutableListOf<MutableList<JSONObject>>()
+        var current = mutableListOf<JSONObject>()
+        for (i in 0 until runs.length()) {
+            val run = runs.optJSONObject(i) ?: continue
+            val text = run.optString("text")
+            if (text.contains("•") || text.contains("·")) {
+                if (current.isNotEmpty()) {
+                    segments.add(current)
+                    current = mutableListOf()
+                }
+            } else {
+                current.add(run)
+            }
+        }
+        if (current.isNotEmpty()) segments.add(current)
+
+        val ignoredLabels = setOf("song", "video", "single", "ep", "album", "playlist", "podcast", "episode")
+        val durationOrStatsRegex = Regex("""(?i)^(\d+:\d{2}(:\d{2})?|[\d.,]+[kmb]?\s*(plays|views|listeners|songs|subscribers)|\d{4})$""")
+
+        for (seg in segments) {
+            val hasAlbumLink = seg.any { r ->
+                val bid = r.optJSONObject("navigationEndpoint")?.optJSONObject("browseEndpoint")?.optString("browseId").orEmpty()
+                bid.startsWith("MPREb") || bid.startsWith("OLAK")
+            }
+            if (hasAlbumLink) continue
+
+            val hasArtistLink = seg.any { r ->
+                val bid = r.optJSONObject("navigationEndpoint")?.optJSONObject("browseEndpoint")?.optString("browseId").orEmpty()
+                bid.startsWith("UC")
+            }
+
+            val joined = seg.joinToString("") { it.optString("text") }
+                .replace(Regex("""\s+"""), " ")
+                .removeSuffix(" - Topic")
+                .trim()
+
+            if (joined.isBlank()) continue
+            if (joined.lowercase(Locale.ROOT) in ignoredLabels) continue
+            if (durationOrStatsRegex.matches(joined)) continue
+
+            if (hasArtistLink) return joined
+        }
+
+        if (linkedArtists.isNotEmpty()) {
+            return linkedArtists.distinct().joinToString(" & ")
+        }
+
+        return segments.firstNotNullOfOrNull { seg ->
+            val joined = seg.joinToString("") { it.optString("text") }.removeSuffix(" - Topic").trim()
+            joined.takeIf {
+                it.isNotBlank() &&
+                    it.lowercase(Locale.ROOT) !in ignoredLabels &&
+                    !durationOrStatsRegex.matches(it)
+            }
+        }.orEmpty()
+    }
+
+    suspend fun fetchFullArtistCredits(videoId: String): String? = withContext(Dispatchers.IO) {
+        val cleanId = videoId.removePrefix("yt_").removePrefix("ytid://")
+        if (cleanId.length != 11) return@withContext null
+
+        val body = JSONObject().apply {
+            put("context", JSONObject().put("client", JSONObject().apply {
+                put("clientName", "WEB_REMIX")
+                put("clientVersion", "1.20260301.01.00")
+                put("hl", "en")
+                put("gl", SettingsManager.contentRegion)
+            }))
+            put("videoId", cleanId)
+            put("isAudioOnly", true)
+        }
+
+        val root = postCleanYouTubeJson(
+            url = "https://music.youtube.com/youtubei/v1/next?key=$PUBLIC_KEY&prettyPrint=false",
+            body = body,
+            ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
+        ) ?: return@withContext null
+
+        findPanelArtistRuns(root)?.let { runs ->
+            extractAllArtistsFromRuns(runs).takeIf { it.isNotBlank() }
+        }
+    }
+
+    private fun findPanelArtistRuns(node: Any?): JSONArray? {
+        when (node) {
+            is JSONObject -> {
+                node.optJSONObject("playlistPanelVideoRenderer")?.let { panel ->
+                    val runs = panel.optJSONObject("longBylineText")?.optJSONArray("runs")
+                        ?: panel.optJSONObject("shortBylineText")?.optJSONArray("runs")
+                    if (runs != null && runs.length() > 0) return runs
+                }
+                node.keys().forEach { k ->
+                    findPanelArtistRuns(node.opt(k))?.let { return it }
+                }
+            }
+            is JSONArray -> {
+                for (i in 0 until node.length()) {
+                    findPanelArtistRuns(node.opt(i))?.let { return it }
+                }
+            }
+        }
+        return null
+    }
 
     private fun walkVideoSearchResults(node: Any?, onTrack: (Track) -> Unit) {
         when (node) {
             is JSONObject -> {
                 node.optJSONObject("videoRenderer")?.let(::extractVideoTrack)?.let(onTrack)
+                node.optJSONObject("compactVideoRenderer")?.let(::extractVideoTrack)?.let(onTrack)
+                node.optJSONObject("gridVideoRenderer")?.let(::extractVideoTrack)?.let(onTrack)
+                node.optJSONObject("musicResponsiveListItemRenderer")?.let(::extractVideoTrack)?.let(onTrack)
                 node.keys().forEach { key -> walkVideoSearchResults(node.opt(key), onTrack) }
             }
             is JSONArray -> {
@@ -950,7 +1388,10 @@ object InnerTubeEngine {
     }
 
     private fun extractVideoTrack(renderer: JSONObject): Track? {
-        val videoId = renderer.optString("videoId").takeIf { it.isNotBlank() } ?: return null
+        val videoId = renderer.optString("videoId").takeIf { it.isNotBlank() }
+            ?: renderer.optJSONObject("navigationEndpoint")?.optJSONObject("watchEndpoint")?.optString("videoId")
+            ?: renderer.optJSONObject("playlistItemData")?.optString("videoId")
+            ?: return null
         val titleNode = renderer.optJSONObject("title")
         val title = titleNode?.optString("simpleText")
             ?.takeIf { it.isNotBlank() }
@@ -959,11 +1400,11 @@ object InnerTubeEngine {
             ?: return null
         val ownerNode = renderer.optJSONObject("ownerText")
             ?: renderer.optJSONObject("shortBylineText")
+        val ownerRuns = ownerNode?.optJSONArray("runs")
+        val artistStr = extractAllArtistsFromRuns(ownerRuns)
         val artist = ownerNode?.optString("simpleText")
             ?.takeIf { it.isNotBlank() }
-            ?: ownerNode?.optJSONArray("runs")?.optJSONObject(0)?.optString("text")
-                ?.takeIf { it.isNotBlank() }
-            .orEmpty()
+            ?: artistStr.ifBlank { "" }
         val thumbnails = renderer.optJSONObject("thumbnail")?.optJSONArray("thumbnails")
         val thumbnail = thumbnails
             ?.optJSONObject((thumbnails.length() - 1).coerceAtLeast(0))
@@ -995,17 +1436,35 @@ object InnerTubeEngine {
      * Searches for songs with strict official channel verification and junk filtering.
      */
     suspend fun searchCleanSongs(query: String): List<Track> {
-        val root = searchRaw(query, "EgWKAQIIAWoKEAMQBBAJEAoQBQ%3D%3D") ?: return emptyList()
+        val trimmed = query.trim()
+        if (trimmed.isBlank()) return emptyList()
 
-        return withContext(Dispatchers.Default) {
-            val tracks = mutableListOf<Track>()
-            walkCleanSearchContent(root, tracks, targetQuery = query)
-            if (tracks.isNotEmpty()) {
-                tracks.distinctBy { it.id }
-            } else {
-                parseContentFromJson(root).tracks
-            }
+        val raw = runCatching {
+            searchRaw(trimmed, "EgWKAQIIAWoKEAMQBBAJEAoQBQ==")
+        }.getOrElse { err ->
+            Log.w(TAG, "InnerTube search failed for '$trimmed': ${err.message}")
+            null
         }
+
+        val tracks = if (raw != null) {
+            withContext(Dispatchers.Default) {
+                val acc = mutableListOf<Track>()
+                walkCleanSearchContent(raw, acc, targetQuery = trimmed)
+                if (acc.isNotEmpty()) {
+                    acc.distinctBy { it.id }
+                } else {
+                    parseContentFromJson(raw).tracks
+                }
+            }
+        } else {
+            emptyList()
+        }
+
+        if (tracks.isEmpty()) {
+            return YouTubeRepository.search(trimmed)
+        }
+        val sanitized = ContentSanitizer.filterSafeTracks(tracks)
+        return if (sanitized.isNotEmpty()) sanitized else tracks
     }
 
     /**
@@ -1141,7 +1600,7 @@ object InnerTubeEngine {
     }
 
     suspend fun searchCleanAlbums(query: String): List<Album> {
-        val root = searchRaw(query, "EgWKAQIYAWoKEAMQBBAJEAoQBQ%3D%3D") ?: return emptyList()
+        val root = searchRaw(query, "EgWKAQIYAWoKEAMQBBAJEAoQBQ==") ?: return emptyList()
         val yearRegex = Regex("""\b(19\d{2}|20\d{2})\b""")
 
         return withContext(Dispatchers.Default) {
@@ -1150,14 +1609,8 @@ object InnerTubeEngine {
                 val subtitle = tile.subtitle
                 val title = tile.title
 
-                // 1. Must be an official album/EP/single (browseId MPREb_ / OLAK5uy_ or subtitle contains "Album"/"EP"/"Single")
-                val isOfficialAlbum = browseId.startsWith("MPREb_") ||
-                        browseId.startsWith("OLAK5uy_") ||
-                        subtitle.contains("Album", ignoreCase = true) ||
-                        subtitle.contains("EP", ignoreCase = true) ||
-                        subtitle.contains("Single", ignoreCase = true)
-
-                if (!isOfficialAlbum) return@mapNotNull null
+                // 1. Must be a valid album/EP/single browseId
+                if (browseId.isBlank()) return@mapNotNull null
 
                 // 2. Reject third-party compilations, playlists, or YouTube noise
                 if (subtitle.contains("Playlist", ignoreCase = true) || subtitle.contains("YouTube", ignoreCase = true)) {
@@ -1212,7 +1665,7 @@ object InnerTubeEngine {
     }
 
     suspend fun searchArtists(query: String): List<ArtistResult> {
-        val root = searchRaw(query, "EgWKAQIgAWoKEAMQBBAJEAoQBQ%3D%3D") ?: return emptyList()
+        val root = searchRaw(query, "EgWKAQIgAWoKEAMQBBAJEAoQBQ==") ?: return emptyList()
         return withContext(Dispatchers.Default) {
             val out = mutableListOf<ArtistResult>()
             walkArtistResults(root, out)
@@ -1386,7 +1839,7 @@ object InnerTubeEngine {
     }
 
     suspend fun searchAlbums(query: String): List<Album> {
-        val root = searchRaw(query, "EgWKAQIYAWoKEAMQBBAJEAoQBQ%3D%3D") ?: return emptyList()
+        val root = searchRaw(query, "EgWKAQIYAWoKEAMQBBAJEAoQBQ==") ?: return emptyList()
         val yearRegex = Regex("\\b(19\\d{2}|20\\d{2})\\b")
         return withContext(Dispatchers.Default) {
             parseContentFromJson(root).playlists.map { tile ->
@@ -1446,7 +1899,7 @@ object InnerTubeEngine {
     }
 
     suspend fun searchPlaylists(query: String): List<Album> {
-        val root = searchRaw(query, "EgWKAQIoAWoKEAMQBBAJEAoQBQ%3D%3D") ?: return emptyList()
+        val root = searchRaw(query, "EgWKAQIoAWoKEAMQBBAJEAoQBQ==") ?: return emptyList()
         return withContext(Dispatchers.Default) {
             parseContentFromJson(root).playlists.map { tile ->
                 Album(
@@ -1696,6 +2149,10 @@ object InnerTubeEngine {
         val col = flexCols.optJSONObject(columnIndex) ?: return null
         val runs = col.optJSONObject("musicResponsiveListItemFlexColumnRenderer")
             ?.optJSONObject("text")?.optJSONArray("runs")
+        if (columnIndex == 1 && runs != null) {
+            val all = extractAllArtistsFromRuns(runs)
+            if (all.isNotBlank()) return all
+        }
         return runs?.optJSONObject(0)?.optString("text")
     }
 
@@ -1782,22 +2239,249 @@ object InnerTubeEngine {
     }
 
     private fun extractArtist(renderer: JSONObject): ArtistResult? {
+        val flexCols = renderer.optJSONArray("flexColumns")
+        val flex0 = flexCols?.optJSONObject(0)?.optJSONObject("musicResponsiveListItemFlexColumnRenderer")
+        val run0 = flex0?.optJSONObject("text")?.optJSONArray("runs")?.optJSONObject(0)
+
         val browseId = renderer.optJSONObject("navigationEndpoint")
             ?.optJSONObject("browseEndpoint")?.optString("browseId")
-            ?.takeIf { it.isNotBlank() } ?: return null
+            ?.takeIf { it.isNotBlank() }
+            ?: run0?.optJSONObject("navigationEndpoint")
+                ?.optJSONObject("browseEndpoint")?.optString("browseId")
+                ?.takeIf { it.isNotBlank() }
+            ?: return null
 
-        val name = renderer.optJSONArray("flexColumns")
-            ?.optJSONObject(0)
-            ?.optJSONObject("musicResponsiveListItemFlexColumnRenderer")
-            ?.optJSONObject("text")?.optJSONArray("runs")
-            ?.optJSONObject(0)?.optString("text") ?: return null
+        val name = run0?.optString("text")?.takeIf { it.isNotBlank() }
+            ?: renderer.optJSONObject("title")?.optJSONArray("runs")?.optJSONObject(0)?.optString("text")
+            ?: return null
 
         val thumbnails = renderer.optJSONObject("thumbnail")
             ?.optJSONObject("musicThumbnailRenderer")
             ?.optJSONObject("thumbnail")?.optJSONArray("thumbnails")
-        val rawThumb = thumbnails?.optJSONObject(thumbnails.length() - 1)?.optString("url").orEmpty()
+        val rawThumb = thumbnails?.optJSONObject((thumbnails.length() - 1).coerceAtLeast(0))?.optString("url").orEmpty()
         val highResThumb = YouTubeRepository.getHighResThumbnailUrl(rawThumb)
 
         return ArtistResult(browseId = browseId, name = name, thumbnailUrl = highResThumb)
     }
+
+    suspend fun resolveVideoDetailsWithKind(
+        videoId: String,
+        clientOrder: List<String> = listOf("ANDROID_VR", "IOS", "TVHTML5_SIMPLY_EMBEDDED_PLAYER"),
+    ): InnerTubeVideoDetails? = withContext(Dispatchers.IO) {
+        val cleanId = videoId.removePrefix("yt_").removePrefix("ytid://")
+        if (cleanId.length != 11) return@withContext null
+
+        var detectedType = ""
+        var detectedKind = MusicVideoKind.UNKNOWN
+        var videoTitle = ""
+        var videoAuthor = ""
+
+        // Keyed by "height_fpsBucket" so every resolution (144p -> 2160p) is kept without duplicates
+        val streamsByQuality = linkedMapOf<String, Pair<Int, ResolvedStream>>()
+        var hlsAutoStream: ResolvedStream? = null
+
+        for (clientName in clientOrder) {
+            val ua = when (clientName.uppercase()) {
+                "ANDROID_VR" -> "com.google.android.apps.youtube.vr.oculus/1.61.48 (Linux; U; Android 12L; Quest 3)"
+                "IOS" -> "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)"
+                "TVHTML5_SIMPLY_EMBEDDED_PLAYER" -> "Mozilla/5.0 (ChromiumStylePlatform) Cobalt/Version"
+                else -> "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
+            }
+
+            val body = JSONObject().apply {
+                put("context", buildCleanVideoContext(clientName))
+                put("videoId", cleanId)
+                put("racyCheckOk", true)
+                put("contentCheckOk", true)
+            }
+
+            val json = postCleanYouTubeJson(
+                url = "https://www.youtube.com/youtubei/v1/player?key=$PUBLIC_KEY&prettyPrint=false",
+                body = body,
+                ua = ua,
+            ) ?: continue
+
+            val vd = json.optJSONObject("videoDetails")
+            if (vd != null && videoTitle.isBlank()) {
+                detectedType = vd.optString("musicVideoType")
+                videoTitle = vd.optString("title")
+                videoAuthor = vd.optString("author")
+
+                val isTopic = videoAuthor.endsWith(" - Topic", ignoreCase = true)
+                val looksNonMv = NON_MV_TITLE_REGEX.containsMatchIn(videoTitle)
+
+                detectedKind = when (detectedType) {
+                    "MUSIC_VIDEO_TYPE_OMV" -> MusicVideoKind.FULL_MUSIC_VIDEO
+                    "MUSIC_VIDEO_TYPE_ATV" -> MusicVideoKind.STATIC_ARTWORK
+                    "MUSIC_VIDEO_TYPE_UGC" -> if (!looksNonMv && !isTopic) MusicVideoKind.LIVE_PERFORMANCE else MusicVideoKind.STATIC_ARTWORK
+                    else -> when {
+                        isTopic || looksNonMv -> MusicVideoKind.STATIC_ARTWORK
+                        LIKELY_MV_TITLE_REGEX.containsMatchIn(videoTitle) -> MusicVideoKind.FULL_MUSIC_VIDEO
+                        else -> MusicVideoKind.UNKNOWN
+                    }
+                }
+            }
+
+            val streamingData = json.optJSONObject("streamingData") ?: continue
+
+            // 1. Capture HLS manifest (usually from IOS) as "Auto" adaptive option
+            val hlsUrl = streamingData.optString("hlsManifestUrl")
+            if (hlsUrl.isNotBlank() && hlsAutoStream == null && probeVideoUrl(hlsUrl, ua, isHls = true)) {
+                hlsAutoStream = ResolvedStream(
+                    url = hlsUrl,
+                    clientName = "$clientName-hls",
+                    headers = mapOf("User-Agent" to ua),
+                    expiresAtMs = parseExpiry(hlsUrl),
+                    label = "HLS Auto",
+                    height = 0,
+                    fps = 30,
+                    isHls = true,
+                )
+            }
+
+            // 2. Collect ALL adaptive video streams (144p, 240p, 360p, 480p, 720p, 1080p, 1440p, 2160p)
+            val clientCandidates = mutableListOf<Pair<Int, ResolvedStream>>()
+
+            fun addCandidate(fmt: JSONObject, isMuxed: Boolean) {
+                val mime = fmt.optString("mimeType")
+                val url = fmt.optString("url")
+                if (!mime.startsWith("video/") || url.isBlank()) return
+
+                val h = fmt.optInt("height", 0)
+                if (h <= 0) return
+                val fps = fmt.optInt("fps", 30)
+                val itag = fmt.optInt("itag", 0)
+
+                val codecRank = when {
+                    mime.contains("avc1", ignoreCase = true) -> 30
+                    mime.contains("vp09", ignoreCase = true) || mime.contains("vp9", ignoreCase = true) -> 20
+                    mime.contains("av01", ignoreCase = true) -> 10
+                    else -> 5
+                }
+                val codecName = when {
+                    mime.contains("avc1", ignoreCase = true) -> "H.264"
+                    mime.contains("vp09", ignoreCase = true) || mime.contains("vp9", ignoreCase = true) -> "VP9"
+                    mime.contains("av01", ignoreCase = true) -> "AV1"
+                    else -> "MP4"
+                }
+                val score = codecRank + (if (isMuxed) 5 else 0) + (if (clientName == "ANDROID_VR") 10 else 0)
+
+                clientCandidates += score to ResolvedStream(
+                    url = url,
+                    clientName = "$clientName-${if (isMuxed) "muxed" else "dash"}",
+                    headers = mapOf("User-Agent" to ua),
+                    expiresAtMs = parseExpiry(url),
+                    label = codecName,
+                    height = h,
+                    fps = fps,
+                    itag = itag,
+                    isHls = false,
+                )
+            }
+
+            streamingData.optJSONArray("adaptiveFormats")?.let { arr ->
+                for (i in 0 until arr.length()) addCandidate(arr.getJSONObject(i), isMuxed = false)
+            }
+            streamingData.optJSONArray("formats")?.let { arr ->
+                for (i in 0 until arr.length()) addCandidate(arr.getJSONObject(i), isMuxed = true)
+            }
+
+            val probeSample = clientCandidates
+                .sortedByDescending { it.first }
+                .firstOrNull { it.second.height in 360..720 }
+                ?: clientCandidates.maxByOrNull { it.first }
+
+            if (probeSample != null && probeVideoUrl(probeSample.second.url, ua, isHls = false)) {
+                for ((score, stream) in clientCandidates) {
+                    val fpsBucket = if (stream.fps >= 50) 60 else 30
+                    val key = "${stream.height}_$fpsBucket"
+                    val existing = streamsByQuality[key]
+                    if (existing == null || score > existing.first) {
+                        streamsByQuality[key] = score to stream
+                    }
+                }
+            }
+
+            if (streamsByQuality.isNotEmpty() || hlsAutoStream != null) break
+        }
+
+        // 3. Fallback / Secondary extraction via NewPipeExtractor (deciphers signature & n-parameter, no 60s cutoff)
+        if (streamsByQuality.isEmpty() && hlsAutoStream == null) runCatching {
+            val service = ServiceList.YouTube
+            val extractor = service.getStreamExtractor("https://www.youtube.com/watch?v=$cleanId")
+            extractor.fetchPage()
+
+            val npStreams = (extractor.videoOnlyStreams.orEmpty() + extractor.videoStreams.orEmpty())
+                .filter { !it.content.isNullOrBlank() && it.height > 0 }
+
+            for (s in npStreams) {
+                val h = s.height
+                val fps = 30
+                val key = "${h}_30"
+                val existing = streamsByQuality[key]
+                if (existing == null || existing.first < 800) {
+                    val codecName = if (s.format == MediaFormat.MPEG_4) "H.264" else "MP4"
+                    val stream = ResolvedStream(
+                        url = s.content,
+                        clientName = "newpipe",
+                        headers = mapOf("User-Agent" to "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36"),
+                        label = codecName,
+                        height = h,
+                        fps = fps,
+                        isHls = false,
+                    )
+                    streamsByQuality[key] = 800 to stream
+                }
+            }
+        }.onFailure { e ->
+            Log.w(TAG, "NewPipeExtractor video resolve error for $cleanId: ${e.message}")
+        }
+
+        val orderedStreams = buildList {
+            hlsAutoStream?.let(::add)
+            addAll(
+                streamsByQuality.values
+                    .map { it.second }
+                    .sortedWith(compareByDescending<ResolvedStream> { it.height }.thenByDescending { it.fps })
+            )
+        }
+
+        Log.d("VideoDebug", "Resolved ${orderedStreams.size} streams for $cleanId (kind=$detectedKind)")
+
+        if (videoTitle.isBlank() && orderedStreams.isEmpty()) return@withContext null
+
+        InnerTubeVideoDetails(
+            videoId = cleanId,
+            title = videoTitle,
+            author = videoAuthor,
+            kind = detectedKind,
+            isExplicit = false,
+            streamCandidates = orderedStreams,
+        )
+    }
+}
+
+@Keep
+enum class MusicVideoKind {
+    FULL_MUSIC_VIDEO,
+    LIVE_PERFORMANCE,
+    LYRIC_VIDEO,
+    STATIC_ARTWORK,
+    UGC_COVER,
+    UNKNOWN
+}
+
+@Keep
+data class InnerTubeVideoDetails(
+    val videoId: String,
+    val title: String,
+    val author: String,
+    val kind: MusicVideoKind,
+    val isExplicit: Boolean,
+    val streamCandidates: List<ResolvedStream> = emptyList()
+) {
+    val isGenuineMusicVideo: Boolean
+        get() = kind == MusicVideoKind.FULL_MUSIC_VIDEO || kind == MusicVideoKind.LIVE_PERFORMANCE
+    val streams: List<ResolvedStream>
+        get() = streamCandidates
 }

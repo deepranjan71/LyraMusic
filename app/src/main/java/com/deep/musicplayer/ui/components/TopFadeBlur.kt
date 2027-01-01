@@ -33,7 +33,7 @@ fun TopFadeBlur(
     hazeState: HazeState,
     modifier: Modifier = Modifier,
 ) {
-    if (SettingsManager.isReduceEffectsEnabled) return
+    if (!SettingsManager.isLiquidGlassPlayer || SettingsManager.isReduceEffectsEnabled) return
 
     val fadeZoneHeight = topBarHeight()
 

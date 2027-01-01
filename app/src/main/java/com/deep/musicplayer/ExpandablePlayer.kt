@@ -6,9 +6,19 @@ import com.deep.musicplayer.ui.player.MusicVideoEngine
 import com.deep.musicplayer.ui.component.PlayingIndicatorBox
 import com.deep.musicplayer.ui.applemusic.UnfoldedBarHeight
 
+import android.app.Activity
+import android.content.Context
+import android.content.ContextWrapper
+import android.content.res.Configuration
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.annotation.Keep
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.fadeIn
@@ -23,6 +33,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.Orientation
+import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.gestures.draggable
 import androidx.compose.foundation.gestures.rememberDraggableState
 import androidx.compose.foundation.layout.*
@@ -39,12 +50,13 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
 import androidx.compose.ui.input.nestedscroll.NestedScrollSource
 import androidx.compose.ui.input.nestedscroll.nestedScroll
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.util.VelocityTracker
 import androidx.compose.ui.unit.Velocity
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.blur
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.blur
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
@@ -57,6 +69,7 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -87,6 +100,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.isSpecified
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionInRoot
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.media3.common.util.UnstableApi
 import com.deep.musicplayer.ui.applemusic.DockGap
 import com.deep.musicplayer.ui.applemusic.FoldedBarHeight
@@ -96,9 +110,10 @@ import com.deep.musicplayer.ui.applemusic.TabBarContainerHeight
 import com.deep.musicplayer.ui.applemusic.TabBarHorizontalInset
 import com.deep.musicplayer.ui.applemusic.TabBarVerticalInset
 import com.deep.musicplayer.ui.applemusic.NextUp
+import com.deep.musicplayer.ui.applemusic.FullScreenCanvasPlayer
 import com.deep.musicplayer.ui.applemusic.NowPlayingActions
-import com.deep.musicplayer.ui.applemusic.NowPlayingScreen
 import com.deep.musicplayer.ui.applemusic.NowPlayingUi
+import com.deep.musicplayer.TasteProfileManager
 import com.deep.musicplayer.ui.player.PlayerStyle
 import com.deep.musicplayer.ui.applemusic.hiRes
 import com.deep.musicplayer.ui.applemusic.foldPhase
@@ -106,6 +121,7 @@ import com.deep.musicplayer.ui.applemusic.liquidGlassSurface
 import com.deep.musicplayer.ui.player.AndroidMusicVideo
 import com.deep.musicplayer.ui.player.MusicVideoOverlay
 import dev.chrisbanes.haze.HazeState
+import kotlin.math.abs
 
 /**
  * One spring for every open/close: critically damped (never bounces), ~0.45s response.
@@ -121,9 +137,9 @@ private val sheetSpec = spring<Float>(
 )
 
 private val queueSpec = spring<Float>(
-    dampingRatio = 0.82f, // Spring bounce
-    stiffness = MOTION_STIFFNESS,
-    visibilityThreshold = 0.0005f,
+    dampingRatio = 0.92f,
+    stiffness = 140f,
+    visibilityThreshold = 0.0001f,
 )
 
 @Keep
@@ -171,42 +187,46 @@ fun ExpandablePlayer(
     val density = LocalDensity.current
     val context = LocalContext.current
     val haptic = LocalHapticFeedback.current
-    val sharedArtworkPlaybackScale by animateFloatAsState(
-        targetValue = if (isPlaying) 1f else 0.84f,
-        animationSpec = spring(dampingRatio = 0.62f, stiffness = Spring.StiffnessLow),
-        label = "sharedArtworkPlaybackScale",
-    )
 
     var showLyricsInline by remember { mutableStateOf(value = false) }
     var showOptionsSheet by remember { mutableStateOf(value = false) }
-    // Queue is now shown INSIDE the player (art shrinks into the header, list takes its place)
     var showQueue by remember { mutableStateOf(value = false) }
-    // Animatable (not animateFloatAsState) so the finger can drive it and a release can hand its
-    // speed to the spring. Re-targeting mid-flight keeps the current velocity, so tapping Queue
-    // while it is still closing turns it straight around from where it is.
     val queueAnim = remember { Animatable(0f) }
-    val queueProgress = queueAnim.value
-    LaunchedEffect(showQueue, state.isExpanded) {
-        queueAnim.animateTo(if (showQueue && state.isExpanded) 1f else 0f, queueSpec)
-    }
-    // Window position of the small-artwork slot in the queue header, and of the card itself
-    var queueArtSlot by remember { mutableStateOf(Offset.Unspecified) }
-    var cardOriginRoot by remember { mutableStateOf(Offset.Zero) }
-    LaunchedEffect(state.isExpanded) { if (!state.isExpanded) showQueue = false }
-    var isShuffleOn by remember { mutableStateOf(false) }
-    var isRepeatOn by remember { mutableStateOf(false) }
+    val queueScope = rememberCoroutineScope()
 
-    var downloadStatus by remember(track) {
-        mutableStateOf<DownloadStatus>(
-            if (track != null && DownloadedSongsManager.isDownloaded(track)) {
-                DownloadStatus.Completed
-            } else {
-                DownloadStatus.Idle
-            }
+    val configuration = LocalConfiguration.current
+    val isLandscape = configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
+
+    val openQueueSpring = remember {
+        spring<Float>(
+            dampingRatio = 0.82f,
+            stiffness = 260f,
+            visibilityThreshold = 0.0005f,
+        )
+    }
+    val closeQueueSpring = remember {
+        spring<Float>(
+            dampingRatio = 0.85f,
+            stiffness = 300f,
+            visibilityThreshold = 0.0005f,
         )
     }
 
-    BackHandler(enabled = state.isExpanded || showQueue) {
+    LaunchedEffect(showQueue) {
+        val target = if (showQueue) 1f else 0f
+        if (queueAnim.targetValue != target) {
+            queueAnim.animateTo(
+                targetValue = target,
+                animationSpec = if (showQueue) openQueueSpring else closeQueueSpring,
+            )
+        }
+    }
+
+    LaunchedEffect(state.isExpanded) { if (!state.isExpanded) showQueue = false }
+
+    val isPlayerExpanded by remember { derivedStateOf { state.progress.value > 0.5f } }
+
+    BackHandler(enabled = isPlayerExpanded) {
         when {
             showQueue -> showQueue = false
             showLyricsInline -> showLyricsInline = false
@@ -223,7 +243,6 @@ fun ExpandablePlayer(
     )
 
     BoxWithConstraints(modifier = modifier.fillMaxSize()) {
-        val maxW = with(density) { this@BoxWithConstraints.maxWidth.toPx() }
         val maxH = with(density) { this@BoxWithConstraints.maxHeight.toPx() }
         val miniH = with(density) { FoldedBarHeight.toPx() }
 
@@ -231,15 +250,10 @@ fun ExpandablePlayer(
         val navBarBottomInset = WindowInsets.navigationBars.getBottom(density).toFloat()
         val barPx = if (bottomBarHeight > 0.dp) with(density) { bottomBarHeight.toPx() } + navBarBottomInset else 0f
 
-        val topInset = WindowInsets.statusBars.getTop(density).toFloat()
+        PlayerStatusBarController(hideStatusBar = isPlayerExpanded)
 
         // Floating Card Layout Adjustments for Mini Player Mode
-        val miniArt = with(density) { 40.dp.toPx() }
         val miniHorizontalMargin = with(density) { TabBarHorizontalInset.toPx() }
-        val miniArtX = with(density) { 10.dp.toPx() } + miniHorizontalMargin
-        val miniArtY = (miniH - miniArt) / 2f
-        val immersiveArtwork = SettingsManager.isImmersivePlayerArtwork
-        val useSharedArtwork = track?.thumbnailUrl?.isNotBlank() == true && !immersiveArtwork
 
         val travel = if (maxH > miniH) {
             (maxH - miniH - barPx).coerceAtLeast(200f)
@@ -251,14 +265,13 @@ fun ExpandablePlayer(
         val sheetH = lerp(miniH, maxH, p).coerceAtLeast(0f)
 
         // ---- Fold: mini player drops beside the compact tab bar ----
-        // foldState.fraction is read here, so this scope recomposes while the fold animates.
         val foldFraction = (foldState?.fraction ?: 0f)
         val fold = if (bottomBarHeight > 0.dp) foldFraction.coerceIn(0f, 1f) * (1f - p) else 0f
-        val fMini = foldPhase(fold, 0.25f, 1f)      // was 0.35f, 1f
+        val fMini = foldPhase(fold, 0.25f, 1f)
 
         val stackedInset = barPx - with(density) { TabBarVerticalInset.toPx() } +
                 with(density) { DockGap.toPx() }
-        val foldedInset = navBarBottomInset + with(density) { 6.dp.toPx() } // same baseline as tab bar
+        val foldedInset = navBarBottomInset + with(density) { 6.dp.toPx() }
         val restInset = lerp(stackedInset, foldedInset, fMini)
         val bottomInset = lerp(restInset, 0f, p).coerceAtLeast(0f)
 
@@ -268,7 +281,6 @@ fun ExpandablePlayer(
         val marginDp = with(density) {
             lerp(lerp(miniHorizontalMargin, FoldReserve.toPx(), safeFMini), 0f, safeP).toDp().coerceAtLeast(0.dp)
         }
-        val marginPx = with(density) { marginDp.toPx() }
         val endPadDp = with(density) {
             lerp(
                 lerp(miniHorizontalMargin, FoldReserve.toPx(), safeFMini),
@@ -276,39 +288,6 @@ fun ExpandablePlayer(
                 safeP,
             ).toDp().coerceAtLeast(0.dp)
         }
-        // ------------------------------------------------------------
-
-        val cardTop = maxH - bottomInset - sheetH
-        val availablePlayerHeight = maxH - topInset - navBarBottomInset -
-                with(density) { 480.dp.toPx() }
-        val sharedArtSize = minOf(
-            (maxW - with(density) { 40.dp.toPx() }).coerceAtLeast(0f),
-            availablePlayerHeight.coerceAtLeast(0f),
-        ).coerceAtLeast(miniArt)
-        val sharedArtX = (maxW - sharedArtSize) / 2f
-        val sharedArtY = topInset + with(density) { 54.dp.toPx() }
-        val sharedArtScale = lerp(miniArt / sharedArtSize, 1f, p) *
-                lerp(1f, sharedArtworkPlaybackScale, p)
-        val sharedArtGlobalX = lerp(miniArtX, sharedArtX, p)
-        val sharedArtGlobalY = lerp(
-            maxH - bottomInset - miniH + miniArtY,
-            sharedArtY,
-            p,
-        )
-        val sharedArtLocalX = sharedArtGlobalX - marginPx
-        val sharedArtLocalY = sharedArtGlobalY - cardTop
-        val sharedArtTargetLocalX = sharedArtX - marginPx
-        val sharedArtTargetLocalY = sharedArtY - cardTop
-
-        // ---- Queue morph: big artwork -> small thumbnail slot in the title row ----
-        val qP = queueProgress.coerceIn(0f, 1f)
-        val queueSlotPx = with(density) { 56.dp.toPx() }
-        val qBlend = if (queueArtSlot.isSpecified) qP else 0f
-        val slotCenterX = queueArtSlot.x - cardOriginRoot.x + queueSlotPx * qP / 2f
-        val slotCenterY = queueArtSlot.y - cardOriginRoot.y + queueSlotPx * qP / 2f
-        val artCenterX = if (qBlend > 0f) lerp(sharedArtLocalX + sharedArtSize / 2f, slotCenterX, qBlend) else sharedArtLocalX + sharedArtSize / 2f
-        val artCenterY = if (qBlend > 0f) lerp(sharedArtLocalY + sharedArtSize / 2f, slotCenterY, qBlend) else sharedArtLocalY + sharedArtSize / 2f
-        val artScale = lerp(sharedArtScale, queueSlotPx / sharedArtSize, qBlend)
 
         val sheetCorner = lerp(with(density) { 32.dp.toPx() }, 0f, p).coerceAtLeast(0f)
 
@@ -332,7 +311,6 @@ fun ExpandablePlayer(
         val dragState = rememberDraggableState { dy ->
             scope.launch {
                 when {
-                    // queue open: the sheet stays put and the queue follows the finger (see onDragStopped)
                     showQueue -> queueAnim.snapTo((queueAnim.value - dy / queueDragTravel).coerceIn(0f, 1f))
                     state.progress.value >= 1f && dy < -15f -> showQueue = true
                     else -> state.progress.snapTo((state.progress.value - dy / travel).coerceIn(0f, 1f))
@@ -342,9 +320,6 @@ fun ExpandablePlayer(
 
         val playerNestedScrollConnection = remember(state, travel, scope) {
             object : NestedScrollConnection {
-                // Apple Music iOS 27 style:
-                // During scroll, let content move over/under the player naturally (no per-frame shrink).
-                // After scroll ends (fling), spring the fold to merged (swipe down) or separated (swipe up).
                 override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset {
                     return Offset.Zero
                 }
@@ -357,8 +332,6 @@ fun ExpandablePlayer(
                     return Offset.Zero
                 }
 
-                // Fold only matters for the collapsed mini player; when the sheet is expanded the
-                // inline queue list must keep its own fling, so never consume velocity here.
                 override suspend fun onPreFling(available: Velocity): Velocity {
                     if (!state.isExpanded) {
                         foldState?.animateTo(scope, if (available.y > 0f) 1f else 0f)
@@ -424,18 +397,16 @@ fun ExpandablePlayer(
 
         Box(
             cardModifier
-                .onGloballyPositioned { cardOriginRoot = it.positionInRoot() }
                 .nestedScroll(playerNestedScrollConnection)
                 .draggable(
                     orientation = Orientation.Vertical,
+                    enabled = !showQueue && !showLyricsInline && !isLandscape,
                     state = dragState,
                     onDragStopped = { v ->
                         scope.launch {
                             if (showQueue) {
-                                // Flick down closes, a flick up keeps it; otherwise wherever the finger left it.
-                                val close = if (kotlin.math.abs(v) > 400f) v > 0f else queueAnim.value < 0.5f
+                                val close = if (abs(v) > 400f) v > 0f else queueAnim.value < 0.5f
                                 showQueue = !close
-                                // The finger's own speed goes into the spring so it carries on as it was moving.
                                 queueAnim.animateTo(
                                     if (close) 0f else 1f,
                                     queueSpec,
@@ -472,22 +443,18 @@ fun ExpandablePlayer(
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     // Mini Player Circular Artwork
-                    if (useSharedArtwork) {
-                        Spacer(Modifier.size(40.dp))
-                    } else {
-                        key(track?.id ?: displayArtworkUrl.orEmpty()) {
-                            AsyncImage(
-                                model = ImageRequest.Builder(context)
-                                    .data(displayArtworkUrl)
-                                    .crossfade(true)
-                                    .build(),
-                                contentDescription = track?.title,
-                                contentScale = ContentScale.Crop,
-                                modifier = Modifier
-                                    .size(40.dp)
-                                    .clip(CircleShape)
-                            )
-                        }
+                    key(track?.id ?: displayArtworkUrl.orEmpty()) {
+                        AsyncImage(
+                            model = ImageRequest.Builder(context)
+                                .data(displayArtworkUrl)
+                                .crossfade(true)
+                                .build(),
+                            contentDescription = track?.title,
+                            contentScale = ContentScale.Crop,
+                            modifier = Modifier
+                                .size(40.dp)
+                                .clip(CircleShape)
+                        )
                     }
                     Spacer(modifier = Modifier.width(10.dp))
 
@@ -573,7 +540,6 @@ fun ExpandablePlayer(
                         )
                     }
                 }
-
             }
 
             // ---------- 2. FULL PLAYER LAYER (Visible when expanded) ----------
@@ -581,52 +547,61 @@ fun ExpandablePlayer(
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
-                        .graphicsLayer { alpha = fullAlpha }
-                ) {
-                    // Immersive Blurred Artwork Backdrop with Bottom Half Blur/Gradient Fade
-                    Box(modifier = Modifier.fillMaxSize()) {
-                        AsyncImage(
-                            model = ImageRequest.Builder(context)
-                                .data(displayArtworkUrl)
-                                .size(48, 48)
-                                .crossfade(true)
-                                .build(),
-                            contentDescription = null,
-                            contentScale = ContentScale.Crop,
-                            modifier = Modifier
-                                .fillMaxSize()
-                                .graphicsLayer(alpha = 0.55f)
-                        )
-                        Box(
-                            modifier = Modifier
-                                .fillMaxSize()
-                                .background(
-                                    Brush.verticalGradient(
-                                        colors = listOf(
-                                            Color.Black.copy(alpha = 0.25f),
-                                            Color.Black.copy(alpha = 0.55f),
-                                            Color.Black.copy(alpha = 0.90f),
-                                            Color.Black
-                                        ),
-                                        startY = 0f,
-                                        endY = Float.POSITIVE_INFINITY
+                        .graphicsLayer {
+                            val pProgress = state.progress.value.coerceIn(0f, 1f)
+                            alpha = ((pProgress - 0.08f) / 0.92f).coerceIn(0f, 1f)
+                        }
+                        .then(
+                            if (!showQueue && !showLyricsInline && !isLandscape) {
+                                Modifier.pointerInput(Unit) {
+                                    val tracker = VelocityTracker()
+                                    detectVerticalDragGestures(
+                                        onDragStart = { tracker.resetTracking() },
+                                        onVerticalDrag = { change, dragAmount ->
+                                            if (state.progress.value > 0.95f) {
+                                                change.consume()
+                                                tracker.addPosition(change.uptimeMillis, change.position)
+                                                queueScope.launch {
+                                                    val delta = dragAmount / queueDragTravel
+                                                    val newProgress = (queueAnim.value - delta).coerceIn(0f, 1f)
+                                                    if (newProgress > 0f && !showQueue) {
+                                                        showQueue = true
+                                                    }
+                                                    queueAnim.snapTo(newProgress)
+                                                }
+                                            }
+                                        },
+                                        onDragEnd = {
+                                            val velY = tracker.calculateVelocity().y
+                                            val currentVal = queueAnim.value
+                                            val shouldOpen = velY < -400f || currentVal > 0.25f
+                                            showQueue = shouldOpen
+                                            queueScope.launch {
+                                                queueAnim.animateTo(
+                                                    targetValue = if (shouldOpen) 1f else 0f,
+                                                    animationSpec = if (shouldOpen) openQueueSpring else closeQueueSpring,
+                                                    initialVelocity = -velY / queueDragTravel,
+                                                )
+                                            }
+                                        },
+                                        onDragCancel = {
+                                            val currentVal = queueAnim.value
+                                            val shouldOpen = currentVal > 0.35f
+                                            showQueue = shouldOpen
+                                            queueScope.launch {
+                                                queueAnim.animateTo(
+                                                    targetValue = if (shouldOpen) 1f else 0f,
+                                                    animationSpec = if (shouldOpen) openQueueSpring else closeQueueSpring,
+                                                )
+                                            }
+                                        },
                                     )
-                                )
+                                }
+                            } else {
+                                Modifier
+                            }
                         )
-                    }
-
-                    if (showLyricsInline && track != null) {
-                        LyricsScreen(
-                            track = track,
-                            currentPositionMs = positionProvider(),
-                            positionProvider = positionProvider,
-                            totalDurationMs = durationMs,
-                            isPlaying = isPlaying,
-                            onPlayPause = onPlayPause,
-                            onSeekTo = onSeekTo,
-                            onClose = { showLyricsInline = false },
-                        ) { showOptionsSheet = true }
-                    } else {
+                ) {
                     val nextTrack = QueueManager.currentQueue.getOrNull(QueueManager.currentIndex + 1)
                     val sourceTitle = QueueManager.activeQueue.title?.takeIf { it.isNotBlank() } ?: "Quick picks"
                     val nowPlayingUi = NowPlayingUi(
@@ -664,84 +639,55 @@ fun ExpandablePlayer(
                         onSearch = onSearchClick,
                     )
 
-                    Box(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .graphicsLayer { alpha = fullAlpha }
-                    ) {
-                        NowPlayingScreen(
-                            ui = nowPlayingUi,
-                            seed = dominantColors.primary,
-                            actions = nowPlayingActions,
-                            immersiveArtwork = immersiveArtwork,
-                            sharedArtwork = useSharedArtwork,
-                            queueProgress = queueProgress,
-                            onQueueArtSlot = { queueArtSlot = it },
-                            queueContent = {
-                                InlineQueueContent(onTrackSelected = onTrackSelected)
-                            },
-                        )
-                    }
-                  }
-                }
-
-                if (useSharedArtwork && !showLyricsInline) {
-                    val videoId = remember(track?.id) { MusicVideoEngine.cleanVideoId(track?.id.orEmpty()) }
-                    val wantVideo = SettingsManager.musicVideoEnabled &&
-                        MusicVideoEngine.isVideoCapable(track?.id.orEmpty())
-
-                    key(track?.id ?: displayArtworkUrl.orEmpty()) {
-                        Box(
-                            modifier = Modifier
-                                .offset {
-                                    IntOffset(
-                                        sharedArtTargetLocalX.roundToInt(),
-                                        sharedArtTargetLocalY.roundToInt(),
-                                    )
-                                }
-                                .size(with(density) { sharedArtSize.toDp() })
-                                .graphicsLayer {
-                                    transformOrigin = TransformOrigin(0.5f, 0.5f)
-                                    scaleX = artScale
-                                    scaleY = artScale
-                                    translationX = artCenterX - sharedArtTargetLocalX - sharedArtSize / 2f
-                                    translationY = artCenterY - sharedArtTargetLocalY - sharedArtSize / 2f
-                                    val visibleCorner = with(density) { lerp(lerp(20.dp.toPx(), 18.dp.toPx(), p), 10.dp.toPx(), qBlend) }
-                                    shape = RoundedCornerShape(
-                                        with(density) {
-                                            (visibleCorner / artScale)
-                                                .coerceAtMost(sharedArtSize / 2f)
-                                                .toDp()
-                                        }
-                                    )
-                                    clip = true
-                                }
-                        ) {
-                            if (wantVideo) {
-                                AndroidMusicVideo(
-                                    videoId = videoId,
-                                    fit = true,
-                                    onRenderedChanged = {},
-                                    modifier = Modifier.fillMaxSize()
-                                )
-                                if (p > 0.9f) {
-                                    MusicVideoOverlay(
-                                        videoId = videoId,
-                                        modifier = Modifier.fillMaxSize()
-                                    )
-                                }
-                            } else {
-                                AsyncImage(
-                                    model = ImageRequest.Builder(context)
-                                        .data(displayArtworkUrl?.hiRes(900) ?: displayArtworkUrl)
-                                        .crossfade(true)
-                                        .build(),
-                                    contentDescription = track?.title,
-                                    contentScale = ContentScale.Crop,
-                                    modifier = Modifier.fillMaxSize()
+                    FullScreenCanvasPlayer(
+                        ui = nowPlayingUi,
+                        seed = dominantColors.primary,
+                        actions = nowPlayingActions,
+                        isSheetVisible = state.progress.value > 0.25f && !showLyricsInline,
+                        isQueueOpen = showQueue,
+                        queueProgressProvider = { queueAnim.value },
+                        onQueueDrag = { deltaFraction ->
+                            queueScope.launch {
+                                queueAnim.snapTo((queueAnim.value - deltaFraction).coerceIn(0f, 1f))
+                            }
+                        },
+                        onQueueDragEnd = { velocityY ->
+                            val initVel = (-velocityY / 1000f).coerceIn(-14f, 14f)
+                            val shouldClose = when {
+                                velocityY > 300f -> true
+                                velocityY < -300f -> false
+                                else -> queueAnim.value < 0.35f
+                            }
+                            showQueue = !shouldClose
+                            queueScope.launch {
+                                queueAnim.animateTo(
+                                    targetValue = if (shouldClose) 0f else 1f,
+                                    initialVelocity = initVel,
+                                    animationSpec = if (shouldClose) closeQueueSpring else openQueueSpring,
                                 )
                             }
-                        }
+                        },
+                        queueContent = { InlineQueueContent(onTrackSelected = onTrackSelected) },
+                        onDislike = {
+                            track?.let {
+                                TasteProfileManager.markTrackNotForMe(it)
+                                TasteProfileManager.flush()
+                            }
+                        },
+                        modifier = Modifier.fillMaxSize(),
+                    )
+
+                    if (showLyricsInline && track != null) {
+                        LyricsScreen(
+                            track = track,
+                            currentPositionMs = positionProvider(),
+                            positionProvider = positionProvider,
+                            totalDurationMs = durationMs,
+                            isPlaying = isPlaying,
+                            onPlayPause = onPlayPause,
+                            onSeekTo = onSeekTo,
+                            onClose = { showLyricsInline = false },
+                        ) { showOptionsSheet = true }
                     }
                 }
             }
@@ -754,4 +700,46 @@ fun ExpandablePlayer(
             onDismiss = { showOptionsSheet = false }
         )
     }
+}
+
+@Composable
+private fun PlayerStatusBarController(hideStatusBar: Boolean) {
+    val view = LocalView.current
+    val lifecycleOwner = LocalLifecycleOwner.current
+
+    fun applyBarVisibility(hide: Boolean) {
+        val window = view.context.findActivity()?.window ?: return
+        val controller = WindowCompat.getInsetsController(window, view)
+        controller.systemBarsBehavior =
+            WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+        if (hide) {
+            controller.hide(WindowInsetsCompat.Type.statusBars())
+        } else {
+            controller.show(WindowInsetsCompat.Type.statusBars())
+        }
+    }
+
+    DisposableEffect(view, hideStatusBar, lifecycleOwner) {
+        applyBarVisibility(hideStatusBar)
+
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME && hideStatusBar) {
+                applyBarVisibility(true)
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+            if (hideStatusBar) {
+                applyBarVisibility(false)
+            }
+        }
+    }
+}
+
+private tailrec fun Context.findActivity(): Activity? = when (this) {
+    is Activity -> this
+    is ContextWrapper -> baseContext.findActivity()
+    else -> null
 }

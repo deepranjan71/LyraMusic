@@ -1,3 +1,11 @@
+# Keep @Keep annotated classes and members from obfuscation/shrinking
+-keep @androidx.annotation.Keep class * { *; }
+-keepclassmembers class * {
+    @androidx.annotation.Keep <fields>;
+    @androidx.annotation.Keep <methods>;
+    @androidx.annotation.Keep <init>(...);
+}
+
 # Keep Gson reflection metadata and models
 -keepclassmembers enum * { *; }
 -keepattributes Signature, *Annotation*, InnerClasses, EnclosingMethod
@@ -9,6 +17,11 @@
 -keep class com.deep.musicplayer.ArtistCatalog { *; }
 -keep class com.deep.musicplayer.RichSearchResult { *; }
 -keep class com.deep.musicplayer.Playlist { *; }
+-keep class com.deep.musicplayer.SearchStateHolder { *; }
+-keep class com.deep.musicplayer.Screen** { *; }
+-keep class com.deep.musicplayer.ui.video.** { *; }
+-keep class com.deep.musicplayer.ui.applemusic.** { *; }
+-keep class com.deep.musicplayer.data.** { *; }
 -keepclassmembers class com.deep.musicplayer.** {
     <fields>;
     <init>(...);

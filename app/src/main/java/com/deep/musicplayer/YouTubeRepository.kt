@@ -315,20 +315,15 @@ object YouTubeRepository {
         resolverInstalled = true
 
         val sources = buildList {
-            for (client in listOf("ANDROID_MUSIC", "VISIONOS", "IOS", "ANDROID_VR", "WEB_REMIX", "ANDROID_TESTSUITE", "ANDROID", "TVHTML5_SIMPLY_EMBEDDED_PLAYER")) {
+            for (client in listOf("ANDROID_VR", "IOS", "ANDROID_MUSIC", "TVHTML5_SIMPLY_EMBEDDED_PLAYER")) {
                 add(StreamSource(name = client.lowercase(), timeoutMs = 2_500L) { id ->
                     InnerTubeEngine.resolveStreamUrl(id, client)
                 })
             }
             add(
                 StreamSource(
-                    name = "piped",
-                    timeoutMs = 4_000L
-                ) { id -> resolveWithPiped(id) })
-            add(
-                StreamSource(
                     name = "newpipe",
-                    timeoutMs = 10_000L
+                    timeoutMs = 8_000L
                 ) { id -> resolveWithNewPipe(id) })
         }
         StreamResolver.install(

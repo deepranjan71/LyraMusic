@@ -56,8 +56,9 @@ fun AlbumScreen(
     onArtistClick: () -> Unit = {},
     onLyricMix: (() -> Unit)? = null,
     isLyricMixBuilding: Boolean = false,
+    onBestPartAutomix: (() -> Unit)? = null,
+    isBestPartAutomixActive: Boolean = false,
     bottomInset: Dp = 180.dp,
-    lyricMix: (@Composable () -> Unit)? = null,
 ) {
     val context = LocalContext.current
     val songMenuState = rememberSongMenuState()
@@ -165,11 +166,9 @@ fun AlbumScreen(
                         onSecondary = onToggleLibrary,
                         onLyricMix = onLyricMix,
                         isLyricMixBuilding = isLyricMixBuilding,
+                        onBestPartAutomix = onBestPartAutomix,
+                        isBestPartAutomixActive = isBestPartAutomixActive,
                     )
-                }
-
-                if (lyricMix != null) {
-                    item { lyricMix() }
                 }
 
                 itemsIndexed(album.tracks, key = { _, t -> t.id }) { i, track ->

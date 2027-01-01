@@ -35,24 +35,34 @@ import java.util.TreeMap
 object HomeCache {
     private const val TAG = "HomeCache"
     private const val MAX_AGE_MS = 30 * 60 * 1000L
-    private const val FILE_NAME = "home_cache_v1.json"
+    private const val FILE_NAME = "home_cache_v2.json"
     private fun currentYear(): Int = runCatching { Year.now().value }.getOrDefault(2026)
+
+    // Official YouTube Charts Top 100 Songs playlist IDs
+    private const val GLOBAL_TOP_100_SONGS_ID = "VLPL4fGSI1pDJn6puJdseH2Rt9sMvt9E2M4i"
+    private const val INDIA_TOP_100_SONGS_ID = "VLPL4fGSI1pDJn4pTWyM3t61lOyZ6_4jcNOw"
+    private const val US_TOP_100_SONGS_ID = "VLPL4fGSI1pDJn6O1LS0XSdF3RyO0Rq_LDeI"
+    private const val UK_TOP_100_SONGS_ID = "VLPL4fGSI1pDJn6_f5P3MnzXg9l3GDfnSlXa"
+
+    private val LABEL_CHANNEL_BLOCKLIST = setOf(
+        "unknown artist", "various artists", "youtube music", "youtube charts",
+        "t-series", "sony music india", "zee music company", "saregama music",
+        "yrf", "tips official", "speed records", "desimusicfactory", "vevo"
+    )
 
     private val REQUESTED_GENRES = listOf(
         "Chill", "Commute", "Energize", "Feel Good", "Pop",
         "Hip Hop", "K-Pop", "Hindi", "R&B", "Today's Hits"
     )
 
-    // Dynamic chart browse targets that rotate/refresh to always get latest
+    // Official YouTube Charts browse targets
     val DYNAMIC_CHART_BROWSE_IDS = listOf(
         "FEmusic_charts",
         "FEmusic_new_releases",
-        "VLPL4fGSI1pDJn3-u4DAxMCEb3Rfc9vI549S", // Global Top 100
-        "VLPL4fGSI1pDJn6O1LS0XSdF3RyO0T_L8371", // Top 100 Music Videos
-        "VLPL4fGSI1pDJn5kI81J1FZ195F088365431", // US Top 100
-        "VLPL4fGSI1pDJn5rX5f8q5G4A49qG513k9B", // India Top 100
-        "VLPL4fGSI1pDJn6O3K7f_TThCjKvdUvX5A7A", // UK Top 100
-        "RDCLAK5uy_kmPRB2xB29x96a0D_j80_Z61Y2G"  // Today's Biggest Hits
+        GLOBAL_TOP_100_SONGS_ID,
+        INDIA_TOP_100_SONGS_ID,
+        US_TOP_100_SONGS_ID,
+        UK_TOP_100_SONGS_ID
     )
 
     private val fallbackShelves = listOf(
@@ -76,10 +86,13 @@ object HomeCache {
         private set
     var trendingSongsTracks by mutableStateOf<List<Track>>(emptyList())
         private set
+    var globalTopSongsTracks by mutableStateOf<List<Track>>(emptyList())
+        private set
     var isLoading by mutableStateOf(false)
         private set
 
     @Volatile private var loadedAtMs = 0L
+    @Volatile private var loadedRegion: String? = null
     @Volatile private var gotFreshData = false
     @Volatile private var genresLoaded = false
     @Volatile private var artistsLoaded = false
@@ -113,10 +126,13 @@ object HomeCache {
                 restored = true
                 withContext(Dispatchers.IO) { safe { restoreFromDisk() } }
             }
-            if (isColdStart && homeShelves.isNotEmpty()) return@withLock
-            if (!force && !isStale()) return@withLock
+            val region = SettingsManager.contentRegion
+            val regionChanged = loadedRegion != null && loadedRegion != region
+            val hasCachedHome = trendingSongsTracks.isNotEmpty() || globalTopSongsTracks.isNotEmpty() || homeShelves.isNotEmpty()
+            if (isColdStart && !regionChanged && hasCachedHome) return@withLock
+            if (!force && !regionChanged && !isStale() && hasCachedHome) return@withLock
 
-            if (force) {
+            if (force || regionChanged) {
                 genresLoaded = false
                 artistsLoaded = false
             }
@@ -124,33 +140,61 @@ object HomeCache {
             isLoading = true
             gotFreshData = false
             try {
-                val region = SettingsManager.contentRegion
-                val chartBrowseTarget = when (region) {
-                    "US" -> "VLPL4fGSI1pDJn5kI81J1fYWK5eZRl1zJ5kK" // Global / US Top 100
-                    "GB" -> "VLPL4fGSI1pDJn6O3K7f_TThCjKvdUvX5A7A" // UK Top 100
-                    "IN" -> "VLPL4fGSI1pDJn5rX5f8q5G4A49qG513k9B" // India Top 100
-                    else -> "FEmusic_charts"
+                val regionalTopSongsId = when (region.uppercase()) {
+                    "IN" -> INDIA_TOP_100_SONGS_ID
+                    "US" -> US_TOP_100_SONGS_ID
+                    "GB", "UK" -> UK_TOP_100_SONGS_ID
+                    else -> null
                 }
 
                 withContext(Dispatchers.IO) {
                     // Phase 1: Local Speed Dial (instant)
                     safe { loadSpeedDial() }
 
-                    // Phase 2: Primary Feeds (Top Charts & Today's Global Hits)
-                    val year = currentYear()
+                    // Phase 2: Official YouTube Charts (Regional Top 100 + Global Top 100 + live FEmusic_charts)
                     coroutineScope {
-                        val c = launch { safe { streamInto(0, chartBrowseTarget) } }
-                        val h = launch { safe { fetchTrendingPlaylistsSlot(1, "Today's Global Hits", "Today's Global Hits $year") } }
-                        val t1 = launch { safe { fetchTrendingPlaylistsSlot(2, "Today's Top Hits", "YouTube Music Today's Hits") } }
-                        val t2 = launch { safe { fetchTrendingPlaylistsSlot(3, "Bollywood & Hindi Hits", "Bollywood Top Hits $year") } }
-                        val t3 = launch { safe { fetchTrendingPlaylistsSlot(4, "Billboard & Global Pop", "Billboard Hot 100 $year") } }
-                        c.join(); h.join(); t1.join(); t2.join(); t3.join()
+                        val chartsJob = launch { safe { streamInto(0, "FEmusic_charts") } }
+                        val regionalJob = launch {
+                            if (regionalTopSongsId != null) {
+                                safe {
+                                    val tracks = withTimeoutOrNull(9000L) {
+                                        InnerTubeEngine.getPlaylistTracks(regionalTopSongsId)
+                                    }.orEmpty()
+                                    val clean = ContentSanitizer.filterSafeTracks(tracks).distinctBy { it.id }.take(50)
+                                    if (clean.isNotEmpty()) {
+                                        gotFreshData = true
+                                        withContext(Dispatchers.Main) { trendingSongsTracks = clean }
+                                    }
+                                }
+                            }
+                        }
+                        val globalJob = launch {
+                            safe {
+                                val tracks = withTimeoutOrNull(9000L) {
+                                    InnerTubeEngine.getPlaylistTracks(GLOBAL_TOP_100_SONGS_ID)
+                                }.orEmpty()
+                                val clean = ContentSanitizer.filterSafeTracks(tracks).distinctBy { it.id }.take(50)
+                                if (clean.isNotEmpty()) {
+                                    gotFreshData = true
+                                    withContext(Dispatchers.Main) {
+                                        globalTopSongsTracks = clean
+                                        if (trendingSongsTracks.isEmpty() && regionalTopSongsId == null) {
+                                            trendingSongsTracks = clean
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        chartsJob.join(); regionalJob.join(); globalJob.join()
                     }
 
-                    // Phase 3: Genre Feeds
-                    safe { loadGenresOnDemand() }
+                    // Phase 3: Popular Artists derived directly from official chart rankings
+                    safe { loadArtistsOnDemand(force = force || regionChanged) }
                 }
-                if (gotFreshData) loadedAtMs = System.currentTimeMillis()
+                if (gotFreshData) {
+                    loadedAtMs = System.currentTimeMillis()
+                    loadedRegion = region
+                }
                 withContext(Dispatchers.IO) { safe { saveToDisk() } }
             } finally {
                 publishJob?.cancel()
@@ -174,25 +218,8 @@ object HomeCache {
     // ---------------- loaders ----------------
 
     // New public method for refresh-only (e.g., pull-to-refresh)
-    suspend fun refresh() = coroutineScope {
+    suspend fun refresh() {
         load(force = true, isColdStart = false)
-        // Also trigger a fresh chart fetch slot (slot 0) after home shelves load
-        try { launch { safe { refreshChartsOnly() } } } catch (_: Exception) { /* best-effort */ }
-    }
-
-    /** Best-effort refresh only of the chart/playlist slots (slot 0). Does not clear other genre/home data. */
-    private suspend fun refreshChartsOnly() {
-        try {
-            val year = currentYear()
-            coroutineScope {
-                val c = launch { safe { streamInto(0, "FEmusic_charts") } }
-                val h = launch { safe { fetchTrendingPlaylistsSlot(1, "Today's Global Hits", "Today's Global Hits $year") } }
-                val t1 = launch { safe { fetchTrendingPlaylistsSlot(2, "Today's Top Hits", "YouTube Music Today's Hits") } }
-                val t2 = launch { safe { fetchTrendingPlaylistsSlot(3, "Bollywood & Hindi Hits", "Bollywood Top Hits $year") } }
-                val t3 = launch { safe { fetchTrendingPlaylistsSlot(4, "Billboard & Global Pop", "Billboard Hot 100 $year") } }
-                c.join(); h.join(); t1.join(); t2.join(); t3.join()
-            }
-        } catch (_: Exception) { /* ignore */ }
     }
 
     private suspend fun loadSpeedDial() {
@@ -212,48 +239,59 @@ object HomeCache {
     // Lazy loader for genres – called when user scrolls to genre section
     suspend fun loadGenresOnDemand(force: Boolean = false) {
         if (!force && genresLoaded) return
-        genresLoaded = true
 
         val sections = withTimeoutOrNull(6000L) { InnerTubeEngine.getMoodsAndGenres() } ?: return
         if (sections.isNotEmpty()) {
-            genreSections = sections
-
-            val allChips = sections.values.flatten()
-            val matched = REQUESTED_GENRES.mapNotNull { req ->
-                allChips.firstOrNull { it.title.contains(req, ignoreCase = true) }
-            }
-            val featured = (allChips - matched.toSet()).distinctBy { it.title }.shuffled().take(2)
-            val targets = matched + featured
-
-            // Load genres gradually in small chunks of 2 with a short pause between chunks for zero UI stutter
-            targets.chunked(2).forEachIndexed { chunkIndex, chunk ->
-                coroutineScope {
-                    chunk.forEachIndexed { i, chip ->
-                        val slot = 10 + (chunkIndex * 2) + i
-                        launch { safe { fetchGenreSlot(slot, chip) } }
-                    }
-                }
-                delay(150L) // Yield CPU time to main thread between genre batches
-            }
+            genresLoaded = true
+            withContext(Dispatchers.Main) { genreSections = sections }
         }
     }
 
-    // Lazy loader for artists – called when user scrolls to artists section
+    // Resolves the most-charted popular artists from official regional + global charts
     suspend fun loadArtistsOnDemand(force: Boolean = false) {
-        if (!force && artistsLoaded) return
-        artistsLoaded = true
+        if (!force && artistsLoaded && topArtists.isNotEmpty()) return
 
-        val names = homeShelves.flatMap { it.tracks }.map { it.artist }.distinct().take(6)
-        val found = arrayOfNulls<ArtistResult>(names.size)
+        val chartPool = (trendingSongsTracks.take(40) + globalTopSongsTracks.take(40))
+            .ifEmpty { homeShelves.flatMap { it.tracks } }
+
+        val rankedNames = chartPool
+            .map { extractPrimaryArtist(it.artist) }
+            .filter { name ->
+                name.length >= 2 && name.lowercase() !in LABEL_CHANNEL_BLOCKLIST
+            }
+            .groupingBy { it.lowercase() }
+            .eachCount()
+            .entries
+            .sortedByDescending { it.value }
+            .map { entry ->
+                chartPool
+                    .map { extractPrimaryArtist(it.artist) }
+                    .firstOrNull { it.equals(entry.key, ignoreCase = true) }
+                    ?: entry.key
+            }
+            .distinctBy { it.lowercase() }
+            .take(10)
+
+        if (rankedNames.isEmpty()) return
+
+        val found = arrayOfNulls<ArtistResult>(rankedNames.size)
+        val gate = Semaphore(3)
         coroutineScope {
-            names.forEachIndexed { i, name ->
+            rankedNames.forEachIndexed { i, name ->
                 launch {
                     safe {
-                        val artist = withTimeoutOrNull(6000L) { InnerTubeEngine.searchArtists(name).firstOrNull() }
+                        val artist = gate.withPermit {
+                            withTimeoutOrNull(6000L) { InnerTubeEngine.searchArtists(name).firstOrNull() }
+                        }
                         if (artist != null) {
-                            synchronized(lock) {
+                            val snapshot = synchronized(lock) {
                                 found[i] = artist
-                                topArtists = found.filterNotNull().distinctBy { it.browseId }
+                                found.filterNotNull().distinctBy { it.browseId }
+                            }
+                            withContext(Dispatchers.Main) {
+                                topArtists = snapshot
+                                artistsLoaded = true
+                                gotFreshData = true
                             }
                         }
                     }
@@ -261,6 +299,12 @@ object HomeCache {
             }
         }
     }
+
+    private fun extractPrimaryArtist(raw: String): String =
+        raw.split(", ", " & ", " feat.", " ft.", " x ", " X ")
+            .first()
+            .removeSuffix(" - Topic")
+            .trim()
 
     /** Publishes page by page on a first load; on a refresh it swaps the slot once at the end (no flicker). */
     private suspend fun streamInto(slot: Int, browseId: String) {
@@ -326,24 +370,6 @@ object HomeCache {
         publishSlot(slot, listOf(shelf))
     }
 
-    private suspend fun loadArtists() = coroutineScope {
-        val names = homeShelves.flatMap { it.tracks }.map { it.artist }.distinct().take(6)
-        val found = arrayOfNulls<ArtistResult>(names.size)
-        names.forEachIndexed { i, name ->
-            launch {
-                safe {
-                    val artist = withTimeoutOrNull(6000L) { InnerTubeEngine.searchArtists(name).firstOrNull() }
-                    if (artist != null) {
-                        synchronized(lock) {
-                            found[i] = artist
-                            topArtists = found.filterNotNull().distinctBy { it.browseId }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
     // ---------------- publishing ----------------
 
     private fun publishSlot(slot: Int, shelves: List<InnerTubeShelf>) {
@@ -359,7 +385,9 @@ object HomeCache {
             publishJob = scope.launch {
                 delay(300L)
                 homeShelves = all
-                if (!trending.isNullOrEmpty()) trendingSongsTracks = trending
+                if (trendingSongsTracks.isEmpty() && !trending.isNullOrEmpty()) {
+                    trendingSongsTracks = ContentSanitizer.filterSafeTracks(trending).distinctBy { it.id }
+                }
             }
         }
     }
@@ -377,13 +405,14 @@ object HomeCache {
     // ---------------- disk cache ----------------
 
     private fun trackToJson(t: Track) = JSONObject()
-        .put("id", t.id).put("title", t.title).put("artist", t.artist).put("thumb", t.thumbnailUrl)
+        .put("id", t.id).put("title", t.title).put("artist", t.artist).put("thumb", t.thumbnailUrl).put("durationMs", t.durationMs)
 
     private fun trackFromJson(o: JSONObject) = Track(
         id = o.optString("id"),
         title = o.optString("title"),
         artist = o.optString("artist"),
-        thumbnailUrl = o.optString("thumb")
+        thumbnailUrl = o.optString("thumb"),
+        durationMs = o.optLong("durationMs", 0L)
     )
 
     private fun shelfToJson(s: InnerTubeShelf) = JSONObject()
@@ -416,6 +445,7 @@ object HomeCache {
         val target = file ?: return
         val root = JSONObject()
         root.put("savedAt", loadedAtMs)
+        loadedRegion?.let { root.put("region", it) }
 
         val slotsJson = JSONObject()
         synchronized(lock) {
@@ -437,10 +467,15 @@ object HomeCache {
             JSONObject().put("browseId", it.browseId).put("name", it.name).put("thumb", it.thumbnailUrl.orEmpty())
         }))
         root.put("speedDial", JSONArray(speedDialTracks.map(::trackToJson)))
+        root.put("trendingSongs", JSONArray(trendingSongsTracks.map(::trackToJson)))
+        root.put("globalTopSongs", JSONArray(globalTopSongsTracks.map(::trackToJson)))
 
         val tmp = File(target.parentFile, "$FILE_NAME.tmp")
         tmp.writeText(root.toString())
-        tmp.renameTo(target)
+        if (!tmp.renameTo(target)) {
+            tmp.copyTo(target, overwrite = true)
+            tmp.delete()
+        }
     }
 
     private fun restoreFromDisk() {
@@ -483,8 +518,13 @@ object HomeCache {
         }
         val dial = root.optJSONArray("speedDial").mapObjects(::trackFromJson)
         if (dial.isNotEmpty()) speedDialTracks = dial
+        val savedTrending = root.optJSONArray("trendingSongs").mapObjects(::trackFromJson)
+        if (savedTrending.isNotEmpty()) trendingSongsTracks = savedTrending
+        val savedGlobal = root.optJSONArray("globalTopSongs").mapObjects(::trackFromJson)
+        if (savedGlobal.isNotEmpty()) globalTopSongsTracks = savedGlobal
 
         // Recent disk data means no network refresh is needed on this launch
         loadedAtMs = root.optLong("savedAt", 0L)
+        loadedRegion = root.optString("region").takeIf { it.isNotBlank() }
     }
 }

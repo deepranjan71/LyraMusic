@@ -38,14 +38,13 @@ import androidx.compose.ui.window.DialogProperties
 import com.deep.musicplayer.PlaylistManager
 import com.deep.musicplayer.data.spotify.SpotifyAuthManager
 import com.deep.musicplayer.data.spotify.SpotifySync
+import com.deep.musicplayer.ui.applemusic.SpotifyCanvasStatusCard
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.json.JSONObject
-import java.util.concurrent.TimeUnit
 
 private const val LOGIN_URL =
     "https://accounts.spotify.com/login?continue=https%3A%2F%2Fopen.spotify.com%2F"
@@ -62,11 +61,6 @@ private val LOGIN_HOST_SUFFIXES = listOf(
 )
 
 private const val MOBILE_USER_AGENT = "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Mobile Safari/537.36"
-
-private val okHttpClient = OkHttpClient.Builder()
-    .connectTimeout(12, TimeUnit.SECONDS)
-    .readTimeout(12, TimeUnit.SECONDS)
-    .build()
 
 private fun hostMatches(uri: Uri?, suffixes: List<String>): Boolean {
     if (uri?.scheme != "https") return false
@@ -135,6 +129,16 @@ fun SpotifyLoginDialog(
     var manualSpDcInput by remember { mutableStateOf("") }
     var isSyncingManual by remember { mutableStateOf(false) }
     var isCheckingSession by remember { mutableStateOf(false) }
+
+    DisposableEffect(Unit) {
+        onDispose {
+            runCatching {
+                webView?.stopLoading()
+                webView?.destroy()
+                webView = null
+            }
+        }
+    }
 
     Dialog(
         onDismissRequest = onDismiss,
@@ -229,6 +233,13 @@ fun SpotifyLoginDialog(
 
                 HorizontalDivider(color = Color.White.copy(alpha = 0.12f))
 
+                if (SpotifyAuthManager.isLoggedIn) {
+                    SpotifyCanvasStatusCard(
+                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
+                        autoVerifyOnAppear = true,
+                    )
+                }
+
                 if (showCookieInput) {
                     Column(
                         modifier = Modifier
@@ -253,7 +264,8 @@ fun SpotifyLoginDialog(
 
                         Button(
                             onClick = {
-                                val cleanCookie = manualSpDcInput.trim().removePrefix("sp_dc=")
+                                val cleanCookie = SpotifyAuthManager.extractSpDc(manualSpDcInput)
+                                    ?: manualSpDcInput.trim().removePrefix("sp_dc=").substringBefore(";").trim()
                                 if (cleanCookie.isBlank()) {
                                     Toast.makeText(context, "Please enter a valid sp_dc cookie", Toast.LENGTH_SHORT).show()
                                     return@Button
@@ -263,6 +275,7 @@ fun SpotifyLoginDialog(
                                 scope.launch(Dispatchers.IO) {
                                     val cookieHeader = "sp_dc=$cleanCookie"
                                     var token: String? = null
+                                    var tokenExpiryMs: Long? = null
                                     var userName: String? = null
                                     var userAvatar: String? = null
 
@@ -273,11 +286,16 @@ fun SpotifyLoginDialog(
                                             .addHeader("Cookie", cookieHeader)
                                             .build()
 
-                                        val resp = okHttpClient.newCall(req).execute()
-                                        val body = resp.body?.string().orEmpty()
-                                        if (body.contains("accessToken")) {
-                                            val json = JSONObject(body)
-                                            token = json.optString("accessToken")
+                                        SpotifyAuthManager.sharedClient.newCall(req).execute().use { resp ->
+                                            val body = resp.body?.string().orEmpty()
+                                            if (resp.isSuccessful && body.contains("accessToken")) {
+                                                val json = JSONObject(body)
+                                                if (!json.optBoolean("isAnonymous", true)) {
+                                                    token = json.optString("accessToken").takeIf { it.isNotBlank() }
+                                                    tokenExpiryMs = json.optLong("accessTokenExpirationTimestampMs", 0L)
+                                                        .takeIf { it > System.currentTimeMillis() }
+                                                }
+                                            }
                                         }
                                     } catch (_: Exception) {}
 
@@ -288,14 +306,15 @@ fun SpotifyLoginDialog(
                                                 .addHeader("Authorization", "Bearer $token")
                                                 .build()
 
-                                            val meResp = okHttpClient.newCall(meReq).execute()
-                                            val meBody = meResp.body?.string().orEmpty()
-                                            if (meBody.contains("display_name")) {
-                                                val meJson = JSONObject(meBody)
-                                                userName = meJson.optString("display_name").takeIf { it.isNotBlank() }
-                                                val images = meJson.optJSONArray("images")
-                                                if (images != null && images.length() > 0) {
-                                                    userAvatar = images.getJSONObject(0).optString("url")
+                                            SpotifyAuthManager.sharedClient.newCall(meReq).execute().use { meResp ->
+                                                val meBody = meResp.body?.string().orEmpty()
+                                                if (meResp.isSuccessful && meBody.contains("display_name")) {
+                                                    val meJson = JSONObject(meBody)
+                                                    userName = meJson.optString("display_name").takeIf { it.isNotBlank() }
+                                                    val images = meJson.optJSONArray("images")
+                                                    if (images != null && images.length() > 0) {
+                                                        userAvatar = images.optJSONObject(0)?.optString("url")
+                                                    }
                                                 }
                                             }
                                         } catch (_: Exception) {}
@@ -307,7 +326,8 @@ fun SpotifyLoginDialog(
                                             cookies = cookieHeader,
                                             token = token,
                                             name = userName ?: "Spotify User",
-                                            avatar = userAvatar
+                                            avatar = userAvatar,
+                                            exactExpiryMs = tokenExpiryMs
                                         )
                                         Toast.makeText(context, "Signed in as ${userName ?: "Spotify User"}!", Toast.LENGTH_SHORT).show()
                                     }
@@ -373,7 +393,8 @@ fun SpotifyLoginDialog(
                                             isCheckingSession = true
 
                                             scope.launch(Dispatchers.IO) {
-                                                var apiToken: String? = token
+                                                var apiToken: String? = null
+                                                var apiExpiryMs: Long? = null
                                                 var userName: String? = null
                                                 var userAvatar: String? = null
 
@@ -384,31 +405,39 @@ fun SpotifyLoginDialog(
                                                         .addHeader("Cookie", "sp_dc=$token")
                                                         .build()
 
-                                                    val resp = okHttpClient.newCall(req).execute()
-                                                    val body = resp.body?.string().orEmpty()
-                                                    if (body.contains("accessToken")) {
-                                                        val json = JSONObject(body)
-                                                        apiToken = json.optString("accessToken")
-                                                    }
-                                                } catch (_: Exception) {}
-
-                                                try {
-                                                    val meReq = Request.Builder()
-                                                        .url("https://api.spotify.com/v1/me")
-                                                        .addHeader("Authorization", "Bearer $apiToken")
-                                                        .build()
-
-                                                    val meResp = okHttpClient.newCall(meReq).execute()
-                                                    val meBody = meResp.body?.string().orEmpty()
-                                                    if (meBody.contains("display_name")) {
-                                                        val meJson = JSONObject(meBody)
-                                                        userName = meJson.optString("display_name").takeIf { it.isNotBlank() }
-                                                        val images = meJson.optJSONArray("images")
-                                                        if (images != null && images.length() > 0) {
-                                                            userAvatar = images.getJSONObject(0).optString("url")
+                                                    SpotifyAuthManager.sharedClient.newCall(req).execute().use { resp ->
+                                                        val body = resp.body?.string().orEmpty()
+                                                        if (resp.isSuccessful && body.contains("accessToken")) {
+                                                            val json = JSONObject(body)
+                                                            if (!json.optBoolean("isAnonymous", true)) {
+                                                                apiToken = json.optString("accessToken").takeIf { it.isNotBlank() }
+                                                                apiExpiryMs = json.optLong("accessTokenExpirationTimestampMs", 0L)
+                                                                    .takeIf { it > System.currentTimeMillis() }
+                                                            }
                                                         }
                                                     }
                                                 } catch (_: Exception) {}
+
+                                                if (!apiToken.isNullOrBlank()) {
+                                                    try {
+                                                        val meReq = Request.Builder()
+                                                            .url("https://api.spotify.com/v1/me")
+                                                            .addHeader("Authorization", "Bearer $apiToken")
+                                                            .build()
+
+                                                        SpotifyAuthManager.sharedClient.newCall(meReq).execute().use { meResp ->
+                                                            val meBody = meResp.body?.string().orEmpty()
+                                                            if (meResp.isSuccessful && meBody.contains("display_name")) {
+                                                                val meJson = JSONObject(meBody)
+                                                                userName = meJson.optString("display_name").takeIf { it.isNotBlank() }
+                                                                val images = meJson.optJSONArray("images")
+                                                                if (images != null && images.length() > 0) {
+                                                                    userAvatar = images.optJSONObject(0)?.optString("url")
+                                                                }
+                                                            }
+                                                        }
+                                                    } catch (_: Exception) {}
+                                                }
 
                                                 withContext(Dispatchers.Main) {
                                                     SpotifyAuthManager.saveSession(
@@ -416,7 +445,8 @@ fun SpotifyLoginDialog(
                                                         cookies = raw,
                                                         token = apiToken,
                                                         name = userName ?: "Spotify User",
-                                                        avatar = userAvatar
+                                                        avatar = userAvatar,
+                                                        exactExpiryMs = apiExpiryMs
                                                     )
                                                     Toast.makeText(context, "Signed in as ${userName ?: "Spotify User"}!", Toast.LENGTH_SHORT).show()
                                                 }

@@ -9,7 +9,9 @@ import com.deep.musicplayer.automix.AutomixQueuePlanner
 import com.deep.musicplayer.automix.LyricLinkStore
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 /**
  * QueueManager - Master Queue State Manager
@@ -41,7 +43,9 @@ object QueueManager {
 
     var onRepeatModeChanged: ((Int) -> Unit)? = null
 
-    private var isReplenishing = false
+    @Volatile private var isReplenishing = false
+    private var queueLoadJob: Job? = null
+    private var queueGeneration = 0L
 
     val currentTrack: Track?
         get() = currentQueue.getOrNull(currentIndex)
@@ -50,10 +54,13 @@ object QueueManager {
      * Sets queue using a polymorphic Queue strategy.
      */
     fun setQueue(queue: Queue) {
+        queueLoadJob?.cancel()
+        val gen = ++queueGeneration
         activeQueue = queue
-        scope.launch(Dispatchers.Main) {
+        queueLoadJob = scope.launch(Dispatchers.Main) {
             try {
                 val status = queue.getInitialStatus().filterSafe()
+                if (queueGeneration != gen) return@launch
                 originalQueue = status.tracks
                 val safeIndex = status.startIndex.coerceIn(0, (status.tracks.size - 1).coerceAtLeast(0))
 
@@ -77,6 +84,8 @@ object QueueManager {
      * Sets queue using a list of tracks (wraps into ListQueue).
      */
     fun setQueue(tracks: List<Track>, startIndex: Int = 0, title: String? = null) {
+        queueLoadJob?.cancel()
+        ++queueGeneration
         val queue = ListQueue(title = title, tracks = tracks, startIndex = startIndex)
         activeQueue = queue
         originalQueue = tracks
@@ -189,20 +198,43 @@ object QueueManager {
     }
 
     fun addNext(track: Track) {
+        if (currentTrack?.id == track.id) return
         val list = currentQueue.toMutableList()
+        val existingIdx = list.indexOfFirst { it.id == track.id }
+        if (existingIdx != -1) {
+            list.removeAt(existingIdx)
+            if (existingIdx < currentIndex) currentIndex--
+        }
         val insertIndex = (currentIndex + 1).coerceIn(0, list.size)
         list.add(insertIndex, track)
         currentQueue = list
-        originalQueue = originalQueue + track
+        if (originalQueue.none { it.id == track.id }) {
+            originalQueue = originalQueue + track
+        }
     }
 
     fun addTracksNext(tracks: List<Track>) {
-        if (tracks.isEmpty()) return
-        val list = currentQueue.toMutableList()
+        val uniqueNew = tracks.distinctBy { it.id }.filter { it.id != currentTrack?.id }
+        if (uniqueNew.isEmpty()) return
+        val movingIds = uniqueNew.map { it.id }.toHashSet()
+        val list = ArrayList<Track>(currentQueue.size + uniqueNew.size)
+        var removedBeforeCurrent = 0
+        currentQueue.forEachIndexed { idx, existing ->
+            if (existing.id in movingIds) {
+                if (idx < currentIndex) removedBeforeCurrent++
+            } else {
+                list.add(existing)
+            }
+        }
+        currentIndex = (currentIndex - removedBeforeCurrent).coerceIn(-1, (list.size - 1).coerceAtLeast(-1))
         val insertIndex = (currentIndex + 1).coerceIn(0, list.size)
-        list.addAll(insertIndex, tracks)
+        list.addAll(insertIndex, uniqueNew)
         currentQueue = list
-        originalQueue = originalQueue + tracks
+        val existingOriginalIds = originalQueue.map { it.id }.toHashSet()
+        val toAppendOriginal = uniqueNew.filter { it.id !in existingOriginalIds }
+        if (toAppendOriginal.isNotEmpty()) {
+            originalQueue = originalQueue + toAppendOriginal
+        }
     }
 
     fun addTrack(track: Track) {
@@ -210,17 +242,22 @@ object QueueManager {
     }
 
     fun hasNext(): Boolean {
-        checkAndTriggerAutoReplenish()
-        return currentQueue.isNotEmpty()
+        if (currentQueue.isEmpty()) return false
+        if (currentIndex < currentQueue.lastIndex) return true
+        return repeatMode != 0 || isAutoplayEnabled
     }
 
     fun hasPrevious(): Boolean = currentIndex > 0
 
     fun peekNext(): Track? {
         if (repeatMode == 2) return null
+        val next = currentQueue.getOrNull(currentIndex + 1)
         if (SettingsManager.isAutomixEnabled) {
             val active = currentTrack
-            if (active != null) {
+            val isDynamicQueue = isShuffleEnabled || isAutoplayEnabled || activeQueue !is ListQueue
+            val protectedByLyricLink = !isShuffleEnabled && active != null && next != null &&
+                LyricLinkStore.owns(active.id, next.id)
+            if (active != null && isDynamicQueue && !protectedByLyricLink) {
                 val upcoming = currentQueue.drop(currentIndex + 1)
                 if (upcoming.isNotEmpty()) {
                     val best = AutomixQueuePlanner.selectBestNextTrack(active, upcoming)
@@ -228,7 +265,7 @@ object QueueManager {
                 }
             }
         }
-        currentQueue.getOrNull(currentIndex + 1)?.let { return it }
+        next?.let { return it }
         return if (repeatMode == 1 && currentQueue.size > 1) currentQueue.first() else null
     }
 
@@ -343,7 +380,9 @@ object QueueManager {
                         .take(15)
 
                     if (blended.isNotEmpty()) {
-                        appendTracks(blended)
+                        withContext(Dispatchers.Main) {
+                            appendTracks(blended)
+                        }
                         Log.d(TAG, "Successfully auto-appended ${blended.size} smart tracks to queue!")
                     }
                 } catch (e: Exception) {
@@ -370,10 +409,14 @@ object QueueManager {
         currentIndex = newCurrentIndex
     }
 
+    fun moveTrack(fromIndex: Int, toIndex: Int) {
+        moveItem(fromIndex, toIndex)
+    }
+
     fun removeAt(index: Int) {
         if (index !in currentQueue.indices) return
         val list = currentQueue.toMutableList()
-        list.removeAt(index)
+        val removed = list.removeAt(index)
         val newCurrentIndex = when {
             index < currentIndex -> currentIndex - 1
             index == currentIndex -> if (list.isEmpty()) -1 else currentIndex.coerceAtMost(list.size - 1)
@@ -381,5 +424,58 @@ object QueueManager {
         }
         currentQueue = list
         currentIndex = newCurrentIndex
+        if (list.none { it.id == removed.id }) {
+            originalQueue = originalQueue.filterNot { it.id == removed.id }
+        }
+    }
+
+    fun removeTrackAt(index: Int) {
+        removeAt(index)
+    }
+
+    /**
+     * Removes a track and returns a snapshot so Undo can restore it to the exact slot.
+     * Returns null if index is out of bounds or if it's the sole remaining track.
+     */
+    fun removeTrackAtWithSnapshot(index: Int): RemovedQueueItem? {
+        if (index !in currentQueue.indices) return null
+        if (index == currentIndex && currentQueue.size <= 1) return null
+
+        val wasCurrent = index == currentIndex
+        val removedTrack = currentQueue[index]
+        removeAt(index)
+
+        return RemovedQueueItem(
+            track = removedTrack,
+            originalIndex = index,
+            wasCurrent = wasCurrent,
+        )
+    }
+
+    /**
+     * Restores a removed track to its original index while keeping currentIndex aligned
+     * with whichever track PlaybackService is currently playing.
+     */
+    fun restoreTrack(item: RemovedQueueItem): Int {
+        val insertIdx = item.originalIndex.coerceIn(0, currentQueue.size)
+        val hadItemsBeforeInsert = currentQueue.isNotEmpty()
+        val list = currentQueue.toMutableList()
+        list.add(insertIdx, item.track)
+        currentQueue = list
+
+        if (hadItemsBeforeInsert && insertIdx <= currentIndex) {
+            currentIndex = (currentIndex + 1).coerceAtMost(currentQueue.lastIndex)
+        }
+        if (originalQueue.none { it.id == item.track.id }) {
+            originalQueue = originalQueue + item.track
+        }
+        return insertIdx
     }
 }
+
+data class RemovedQueueItem(
+    val track: Track,
+    val originalIndex: Int,
+    val wasCurrent: Boolean,
+    val token: Long = System.nanoTime(),
+)

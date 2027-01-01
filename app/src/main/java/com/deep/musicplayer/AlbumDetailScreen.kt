@@ -1,5 +1,6 @@
 package com.deep.musicplayer
 
+import android.util.Log
 import androidx.compose.animation.AnimatedVisibilityScope
 import androidx.compose.animation.ExperimentalSharedTransitionApi
 import androidx.compose.animation.SharedTransitionScope
@@ -24,10 +25,10 @@ import kotlinx.coroutines.launch
 import com.deep.musicplayer.ui.applemusic.AlbumScreen
 import com.deep.musicplayer.ui.applemusic.AlbumUi
 import com.deep.musicplayer.ui.applemusic.AppleTrack
-import com.deep.musicplayer.ui.applemusic.BestPartMixRow
 import com.deep.musicplayer.ui.applemusic.LyricMixRow
 import com.deep.musicplayer.ui.applemusic.LyricMixState
 import com.deep.musicplayer.automix.BestPartAutomixManager
+import com.deep.musicplayer.data.spotify.SpotifyCanvasVault
 import dev.chrisbanes.haze.HazeState
 
 @OptIn(ExperimentalSharedTransitionApi::class)
@@ -69,27 +70,38 @@ fun AlbumDetailScreen(
                 isTracksLoading = false
             } else {
                 isTracksLoading = true
-                var tracks = if (album.id.startsWith("spotify_")) {
-                    SpotifyRepository.getPlaylistTracks(album.id)
-                } else {
-                    val cleanId = album.id.removePrefix("yt_pl_").removePrefix("yt_")
-                    coroutineScope {
-                        val d1 = async(Dispatchers.IO) { InnerTubeEngine.getPlaylistTracks(cleanId) }
-                        val d2 = async(Dispatchers.IO) { MusicRepository.getAlbumDetails(album.id) }
-                        val d3 = async(Dispatchers.IO) { YouTubeRepository.getPlaylistTracks(cleanId) }
-                        val t1 = d1.await()
-                        if (t1.isNotEmpty()) t1 else {
-                            val t2 = d2.await()
-                            if (t2.isNotEmpty()) t2 else d3.await()
+                try {
+                    val tracks = if (album.id.startsWith("spotify_")) {
+                        runCatching { SpotifyRepository.getPlaylistTracks(album.id) }.getOrDefault(emptyList())
+                    } else {
+                        val cleanId = album.id.removePrefix("yt_pl_").removePrefix("yt_")
+                        coroutineScope {
+                            val d1 = async(Dispatchers.IO) { runCatching { InnerTubeEngine.getPlaylistTracks(cleanId) }.getOrDefault(emptyList()) }
+                            val d2 = async(Dispatchers.IO) { runCatching { MusicRepository.getAlbumDetails(album.id) }.getOrDefault(emptyList()) }
+                            val d3 = async(Dispatchers.IO) { runCatching { YouTubeRepository.getPlaylistTracks(cleanId) }.getOrDefault(emptyList()) }
+                            val t1 = d1.await()
+                            if (t1.isNotEmpty()) t1 else {
+                                val t2 = d2.await()
+                                if (t2.isNotEmpty()) t2 else d3.await()
+                            }
                         }
                     }
+                    if (tracks.isNotEmpty()) {
+                        albumTracks = tracks
+                        AlbumCache.putTracks(album.id, tracks)
+                    }
+                } catch (e: Exception) {
+                    Log.e("AlbumDetailScreen", "Error loading album tracks for ${album.id}", e)
+                } finally {
+                    isTracksLoading = false
                 }
-                if (tracks.isNotEmpty()) {
-                    albumTracks = tracks
-                    AlbumCache.putTracks(album.id, tracks)
-                }
-                isTracksLoading = false
             }
+        }
+    }
+
+    LaunchedEffect(albumTracks) {
+        if (albumTracks.isNotEmpty()) {
+            SpotifyCanvasVault.prefetchTracks(context, albumTracks)
         }
     }
 
@@ -160,22 +172,16 @@ fun AlbumDetailScreen(
                 val foundIndex = shownTracks.indexOfFirst { it.id == appleTrack.id }
                 if (foundIndex != -1) onTrackSelected(shownTracks, foundIndex)
             },
-            lyricMix = if (albumTracks.size >= 2) {
+            onBestPartAutomix = if (shownTracks.size >= 2) {
                 {
-                    val isBestPartActive = BestPartAutomixManager.isBestPartAutomixActive
-                    BestPartMixRow(
-                        isActive = isBestPartActive,
-                        songCount = albumTracks.size,
-                        onClick = {
-                            if (isBestPartActive) {
-                                BestPartAutomixManager.stopBestPartAutomix()
-                            } else {
-                                BestPartAutomixManager.startBestPartAutomix(shownTracks, 0, onTrackSelected)
-                            }
-                        }
-                    )
+                    if (BestPartAutomixManager.isBestPartAutomixActive) {
+                        BestPartAutomixManager.stopBestPartAutomix()
+                    } else {
+                        BestPartAutomixManager.startBestPartAutomix(shownTracks, 0, onTrackSelected)
+                    }
                 }
-            } else null
+            } else null,
+            isBestPartAutomixActive = BestPartAutomixManager.isBestPartAutomixActive,
         )
     }
 }

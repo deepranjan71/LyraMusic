@@ -1,3 +1,4 @@
 <resources>
     <string name="app_name">Lyra</string>
+    <string name="download_channel_name">Music Downloads</string>
 </resources>

@@ -12,14 +12,19 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.selects.select
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import okhttp3.Call
+import okhttp3.Callback
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
-import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.Response
+import java.io.IOException
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import java.util.Locale
+import kotlin.coroutines.resume
 
 /*
  * StreamResolver - Multi-Client YouTube InnerTube Audio Stream Resolver
@@ -35,7 +40,20 @@ data class ResolvedStream(
     val headers: Map<String, String> = emptyMap(),
     val expiresAtMs: Long = 0L,
     val label: String? = null,
-)
+    val height: Int = 0,          // 0 = Auto (HLS)
+    val fps: Int = 30,
+    val itag: Int = 0,
+    val isHls: Boolean = false,
+) {
+    val qualityLabel: String
+        get() = when {
+            isHls || height <= 0 -> "Auto"
+            height >= 2160 -> if (fps >= 50) "2160p60 4K" else "2160p 4K"
+            height >= 1440 -> if (fps >= 50) "1440p60" else "1440p"
+            fps >= 50 -> "${height}p${fps}"
+            else -> "${height}p"
+        }
+}
 
 class StreamSource(
     val name: String,
@@ -46,8 +64,8 @@ class StreamSource(
 class StreamResolver(
     private val scope: CoroutineScope,
     private val sources: List<StreamSource>,
-    private val benchAfterFailures: Int = 10,
-    private val benchMs: Long = 10_000L,
+    private val benchAfterFailures: Int = 4,
+    private val benchMs: Long = 30_000L,
 ) {
     private class Entry(val stream: ResolvedStream, val validUntil: Long)
 
@@ -74,68 +92,76 @@ class StreamResolver(
     /** Call when playback of a cached URL fails (e.g. HTTP 403 / 410): forces a fresh lookup next time. */
     fun invalidate(videoId: String) { cache.remove(videoId) }
 
-    private suspend fun resolveUncached(videoId: String): ResolvedStream? = coroutineScope {
+    private suspend fun resolveUncached(videoId: String): ResolvedStream? {
         val started = now()
 
         val fastSources = sources.filter { it.name != "newpipe" }
         val allBenched = fastSources.isNotEmpty() && fastSources.all { (benchedUntil[it.name] ?: 0L) > now() }
-        val pending = fastSources.mapNotNull { source ->
-            if (!allBenched && (benchedUntil[source.name] ?: 0L) > now()) {
-                null
-            } else {
-                source to async(Dispatchers.IO) {
-                    val stream = try {
-                        withTimeoutOrNull(source.timeoutMs) { source.resolve(videoId) }
-                    } catch (cancelled: CancellationException) {
-                        throw cancelled
-                    } catch (error: Exception) {
-                        Log.w(TAG, "${source.name} failed resolving $videoId", error)
-                        null
-                    }
-                    source to stream?.takeIf { it.url.isNotBlank() }
-                }
-            }
+        val eligibleSources = if (allBenched) {
+            fastSources
+        } else {
+            fastSources.filter { (benchedUntil[it.name] ?: 0L) <= now() }
         }
 
-        try {
-            val unresolved = pending.toMutableList()
-            while (unresolved.isNotEmpty()) {
-                val completed = select<Pair<StreamSource, ResolvedStream?>> {
-                    unresolved.forEach { (_, request) ->
-                        request.onAwait { it }
+        // Race in small waves so a healthy primary client avoids firing all 9 sources at once.
+        for (wave in eligibleSources.chunked(WAVE_SIZE)) {
+            val waveWinner = coroutineScope {
+                val pending = wave.map { source ->
+                    source to async(Dispatchers.IO) {
+                        val stream = try {
+                            withTimeoutOrNull(source.timeoutMs) { source.resolve(videoId) }
+                        } catch (cancelled: CancellationException) {
+                            throw cancelled
+                        } catch (error: Exception) {
+                            Log.w(TAG, "${source.name} failed resolving $videoId", error)
+                            null
+                        }
+                        source to stream?.takeIf { it.url.isNotBlank() }
                     }
-                }
-                unresolved.removeAll { it.first === completed.first }
-                val (source, stream) = completed
-                if (stream != null) {
-                    val candidate = stream.withMediaHeaders()
-                    if (probe(candidate)) {
-                        failStreak[source.name] = 0
-                        val took = now() - started
-                        Log.d(TAG, "${source.name} resolved and verified $videoId in ${took}ms")
-                        cache[videoId] = Entry(candidate, validUntil(candidate))
-                        return@coroutineScope candidate
-                    }
-                    Log.w(TAG, "${source.name} returned an unusable media URL for $videoId")
                 }
 
-                // Do not bench sources on general network/connectivity errors
-                val failures = (failStreak[source.name] ?: 0) + 1
-                failStreak[source.name] = failures
-                if (failures >= benchAfterFailures) {
-                    benchedUntil[source.name] = now() + benchMs
-                    failStreak[source.name] = 0
-                    Log.w(TAG, "Temporarily skipping ${source.name} after $failures stream failures")
+                try {
+                    val unresolved = pending.toMutableList()
+                    while (unresolved.isNotEmpty()) {
+                        val completed = select<Pair<StreamSource, ResolvedStream?>> {
+                            unresolved.forEach { (_, request) ->
+                                request.onAwait { it }
+                            }
+                        }
+                        unresolved.removeAll { it.first === completed.first }
+                        val (source, stream) = completed
+                        if (stream != null) {
+                            val candidate = stream.withMediaHeaders()
+                            if (probe(candidate)) {
+                                failStreak[source.name] = 0
+                                val took = now() - started
+                                Log.d(TAG, "${source.name} resolved and verified $videoId in ${took}ms")
+                                cache[videoId] = Entry(candidate, validUntil(candidate))
+                                return@coroutineScope candidate
+                            }
+                            Log.w(TAG, "${source.name} returned an unusable media URL for $videoId")
+                        }
+
+                        val failures = (failStreak[source.name] ?: 0) + 1
+                        failStreak[source.name] = failures
+                        if (failures >= benchAfterFailures) {
+                            benchedUntil[source.name] = now() + benchMs
+                            failStreak[source.name] = 0
+                            Log.w(TAG, "Temporarily skipping ${source.name} after $failures stream failures")
+                        }
+                    }
+                    null
+                } finally {
+                    pending.forEach { (_, request) ->
+                        if (!request.isCompleted) request.cancel()
+                    }
                 }
             }
-        } finally {
-            pending.forEach { (_, request) ->
-                if (!request.isCompleted) request.cancel()
-            }
+            if (waveWinner != null) return waveWinner
         }
 
         // Keep the extractor fallback last; direct InnerTube clients return as soon as one succeeds.
-        val newpipeSource = sources.firstOrNull { it.name == "newpipe" } ?: return@coroutineScope null
+        val newpipeSource = sources.firstOrNull { it.name == "newpipe" } ?: return null
         val newpipeStream = try {
             withTimeoutOrNull(newpipeSource.timeoutMs) {
                 withContext(Dispatchers.IO) { newpipeSource.resolve(videoId) }
@@ -151,11 +177,11 @@ class StreamResolver(
             if (probe(candidate)) {
                 Log.d(TAG, "newpipe resolved and verified $videoId in ${now() - started}ms (fallback)")
                 cache[videoId] = Entry(candidate, validUntil(candidate))
-                return@coroutineScope candidate
+                return candidate
             }
             Log.w(TAG, "NewPipe returned an unusable media URL for $videoId")
         }
-        null
+        return null
     }
 
     private fun ResolvedStream.withMediaHeaders(): ResolvedStream =
@@ -165,8 +191,40 @@ class StreamResolver(
             }
         )
 
-    private suspend fun probe(stream: ResolvedStream): Boolean = withContext(Dispatchers.IO) {
-        stream.url.isNotBlank() && (stream.url.startsWith("http://") || stream.url.startsWith("https://") || stream.url.startsWith("file://") || stream.url.startsWith("content://"))
+    private suspend fun probe(stream: ResolvedStream): Boolean {
+        val url = stream.url
+        if (url.isBlank()) return false
+        if (url.startsWith("file://") || url.startsWith("content://")) return true
+        if (!url.startsWith("http://") && !url.startsWith("https://")) return false
+
+        val isHls = stream.isHls || url.contains(".m3u8", ignoreCase = true)
+        val req = runCatching {
+            Request.Builder()
+                .url(url)
+                .get()
+                .apply {
+                    stream.headers.forEach { (k, v) -> header(k, v) }
+                    if (!isHls) {
+                        header("Range", "bytes=0-${PROBE_BYTES - 1}")
+                    }
+                }
+                .build()
+        }.getOrNull() ?: return false
+
+        return suspendCancellableCoroutine { cont ->
+            val call = probeClient.newCall(req)
+            cont.invokeOnCancellation { call.cancel() }
+            call.enqueue(object : Callback {
+                override fun onResponse(call: Call, response: Response) {
+                    val ok = response.use { it.isSuccessful }
+                    if (cont.isActive) cont.resume(ok)
+                }
+
+                override fun onFailure(call: Call, e: IOException) {
+                    if (cont.isActive) cont.resume(false)
+                }
+            })
+        }
     }
 
     private fun validUntil(s: ResolvedStream): Long {
@@ -179,10 +237,11 @@ class StreamResolver(
 
     companion object {
         private const val PROBE_BYTES = 1024L
+        private const val WAVE_SIZE = 3
         private const val DEFAULT_MEDIA_USER_AGENT =
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
                 "(KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36"
-        private val probeClient = OkHttpClient.Builder()
+        private val probeClient = LyraHttpClient.base.newBuilder()
             .connectTimeout(3, TimeUnit.SECONDS)
             .readTimeout(3, TimeUnit.SECONDS)
             .callTimeout(4, TimeUnit.SECONDS)
@@ -207,6 +266,8 @@ class StreamResolver(
                 else -> null
             }
             val userAgent = when {
+                client == "ANDROID_MUSIC" ->
+                    "com.google.android.apps.youtube.music/${version ?: "7.16.53"} (Linux; U; Android 14)"
                 client.startsWith("IOS") -> {
                     val v = version ?: "19.29.1"
                     "com.google.ios.youtube/$v (iPhone; CPU iPhone OS 17_5_1 like Mac OS X)"

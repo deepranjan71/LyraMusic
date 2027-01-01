@@ -19,6 +19,9 @@ import com.deep.musicplayer.SettingsManager
 import com.deep.musicplayer.Track
 import com.deep.musicplayer.TransitionFilters
 import java.util.concurrent.CopyOnWriteArraySet
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.cos
@@ -36,10 +39,10 @@ class CrossfadeController(
     private val onIncomingFailure: (Track, PlaybackException) -> Unit = { _, _ -> },
     private val onSeekToNext: () -> Unit = {},
     private val onSeekToPrevious: () -> Unit = {},
-    // fraction of fade progress at which to perform the deck handoff. 0.0..1.0
     private val handoffFraction: Float = SettingsManager.handoffFraction,
-    // timeout in milliseconds to force fade start if incoming deck never becomes playWhenReady
-    private val fallbackFadeTimeoutMs: Long = SettingsManager.fallbackFadeTimeoutMs.toLong()
+    private val fallbackFadeTimeoutMs: Long = SettingsManager.fallbackFadeTimeoutMs.toLong(),
+    private val targetSpeedProvider: () -> Float = { 1f },
+    private val targetPitchProvider: () -> Float = { 1f }
 ) {
     private companion object {
         private const val TAG = "CrossfadeController"
@@ -47,90 +50,84 @@ class CrossfadeController(
         private const val MAX_INCOMING_WAIT_MS = 10_000L
     }
 
+    @Volatile
     var activePlayer: ExoPlayer = playerA
         private set
-
     var idlePlayer: ExoPlayer = playerB
         private set
 
-    private val listeners = CopyOnWriteArraySet<Player.Listener>()
+    @Volatile
+    var isTransitioning = false
+        private set
 
-    val forwardingPlayer = object : ForwardingPlayer(playerA) {
-        override fun getWrappedPlayer(): Player = activePlayer
+    private var transitionGeneration = 0L
+    private var transitionListener: Player.Listener? = null
+    private var outgoingTransitionListener: Player.Listener? = null
+    private var transitionIncoming: ExoPlayer? = null
+    private var transitionOutgoing: ExoPlayer? = null
+    private var fallbackFadeStartRunnable: Runnable? = null
+    private var hasHandedOff = false
+    private var retuneRunnable: Runnable? = null
 
+    private val mainHandler = Handler(Looper.getMainLooper())
+
+    private val forwardingListeners = CopyOnWriteArraySet<Player.Listener>()
+
+    private fun bridgeListener(deck: ExoPlayer): Player.Listener = object : Player.Listener {
+        private fun active(block: Player.Listener.() -> Unit) {
+            if (deck === activePlayer) {
+                forwardingListeners.forEach(block)
+            }
+        }
+
+        override fun onIsPlayingChanged(isPlaying: Boolean) = active { onIsPlayingChanged(isPlaying) }
+        override fun onPlaybackStateChanged(state: Int) = active { onPlaybackStateChanged(state) }
+        override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) =
+            active { onPlayWhenReadyChanged(playWhenReady, reason) }
+
+        override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) =
+            active { onMediaItemTransition(mediaItem, reason) }
+
+        override fun onPositionDiscontinuity(
+            oldPosition: Player.PositionInfo,
+            newPosition: Player.PositionInfo,
+            reason: Int
+        ) = active { onPositionDiscontinuity(oldPosition, newPosition, reason) }
+
+        override fun onTimelineChanged(timeline: Timeline, reason: Int) =
+            active { onTimelineChanged(timeline, reason) }
+
+        override fun onMediaMetadataChanged(mediaMetadata: MediaMetadata) =
+            active { onMediaMetadataChanged(mediaMetadata) }
+
+        override fun onRepeatModeChanged(repeatMode: Int) =
+            active { onRepeatModeChanged(repeatMode) }
+
+        override fun onShuffleModeEnabledChanged(enabled: Boolean) =
+            active { onShuffleModeEnabledChanged(enabled) }
+
+        override fun onPlayerError(error: PlaybackException) =
+            active { onPlayerError(error) }
+
+        override fun onPlayerErrorChanged(error: PlaybackException?) =
+            active { onPlayerErrorChanged(error) }
+
+        override fun onPlaybackParametersChanged(params: PlaybackParameters) =
+            active { onPlaybackParametersChanged(params) }
+    }
+
+    init {
+        playerA.addListener(bridgeListener(playerA))
+        playerB.addListener(bridgeListener(playerB))
+    }
+
+    val forwardingPlayer: Player = object : ForwardingPlayer(activePlayer) {
         override fun addListener(listener: Player.Listener) {
-            listeners.add(listener)
+            forwardingListeners.add(listener)
         }
 
         override fun removeListener(listener: Player.Listener) {
-            listeners.remove(listener)
-        }
-
-        override fun isCommandAvailable(command: Int): Boolean {
-            return command == COMMAND_SEEK_IN_CURRENT_MEDIA_ITEM ||
-                   command == COMMAND_SEEK_TO_MEDIA_ITEM ||
-                   command == COMMAND_SEEK_BACK ||
-                   command == COMMAND_SEEK_FORWARD ||
-                   command == COMMAND_SEEK_TO_NEXT ||
-                   command == COMMAND_SEEK_TO_NEXT_MEDIA_ITEM ||
-                   command == COMMAND_SEEK_TO_PREVIOUS ||
-                   command == COMMAND_SEEK_TO_PREVIOUS_MEDIA_ITEM ||
-                   command == COMMAND_PLAY_PAUSE ||
-                   activePlayer.isCommandAvailable(command)
-        }
-
-        override fun getAvailableCommands(): Player.Commands {
-            return activePlayer.availableCommands.buildUpon()
-                .add(COMMAND_SEEK_IN_CURRENT_MEDIA_ITEM)
-                .add(COMMAND_SEEK_TO_MEDIA_ITEM)
-                .add(COMMAND_SEEK_BACK)
-                .add(COMMAND_SEEK_FORWARD)
-                .add(COMMAND_PLAY_PAUSE)
-                .add(COMMAND_SEEK_TO_NEXT)
-                .add(COMMAND_SEEK_TO_NEXT_MEDIA_ITEM)
-                .add(COMMAND_SEEK_TO_PREVIOUS)
-                .add(COMMAND_SEEK_TO_PREVIOUS_MEDIA_ITEM)
-                .build()
-        }
-
-        override fun seekTo(positionMs: Long) {
-            cancelTransitionNow()
-            activePlayer.seekTo(positionMs)
-        }
-
-        override fun seekTo(mediaItemIndex: Int, positionMs: Long) {
-            cancelTransitionNow()
-            activePlayer.seekTo(mediaItemIndex, positionMs)
-        }
-
-        override fun seekBack() {
-            cancelTransitionNow()
-            activePlayer.seekBack()
-        }
-
-        override fun seekForward() {
-            cancelTransitionNow()
-            activePlayer.seekForward()
-        }
-
-        override fun seekToNext() {
-            cancelTransitionNow()
-            onSeekToNext()
-        }
-
-        override fun seekToNextMediaItem() {
-            cancelTransitionNow()
-            onSeekToNext()
-        }
-
-        override fun seekToPrevious() {
-            cancelTransitionNow()
-            onSeekToPrevious()
-        }
-
-        override fun seekToPreviousMediaItem() {
-            cancelTransitionNow()
-            onSeekToPrevious()
+            forwardingListeners.remove(listener)
         }
 
         override fun play() {
@@ -138,12 +135,6 @@ class CrossfadeController(
         }
 
         override fun pause() {
-            if (isTransitioning) {
-                cancelTransitionNow()
-                idlePlayer.stop()
-            } else {
-                idlePlayer.pause()
-            }
             activePlayer.pause()
         }
 
@@ -165,26 +156,26 @@ class CrossfadeController(
             activePlayer.volume = volume
         }
 
-        override fun getVolume(): Float = activePlayer.volume
+        override fun seekTo(mediaItemIndex: Int, positionMs: Long) {
+            cancelTransitionNow()
+            activePlayer.seekTo(mediaItemIndex, positionMs)
+        }
 
-        override fun getCurrentPosition(): Long = activePlayer.currentPosition
+        override fun seekTo(positionMs: Long) {
+            cancelTransitionNow()
+            activePlayer.seekTo(positionMs)
+        }
 
-        override fun getDuration(): Long = activePlayer.duration
+        override fun seekToNext() {
+            cancelTransitionNow()
+            onSeekToNext()
+        }
 
-        override fun getBufferedPosition(): Long = activePlayer.bufferedPosition
+        override fun seekToPrevious() {
+            cancelTransitionNow()
+            onSeekToPrevious()
+        }
 
-        override fun isPlaying(): Boolean = activePlayer.isPlaying
-
-        override fun getPlaybackState(): Int = activePlayer.playbackState
-
-        override fun getCurrentMediaItem(): MediaItem? = activePlayer.currentMediaItem
-
-        override fun getMediaMetadata(): MediaMetadata = activePlayer.mediaMetadata
-
-        // ---- FIX: ForwardingPlayer sends every method you do NOT override to the
-        // player given to its constructor (deck A), no matter what getWrappedPlayer()
-        // returns. After the first deck swap the audible deck is B, so these calls
-        // were landing on the idle deck and the old song kept playing.
         override fun setMediaItem(mediaItem: MediaItem) {
             cancelTransitionNow()
             idlePlayer.stop()
@@ -215,11 +206,73 @@ class CrossfadeController(
             activePlayer.setMediaItems(mediaItems, resetPosition)
         }
 
+        override fun setMediaItems(
+            mediaItems: MutableList<MediaItem>,
+            startIndex: Int,
+            startPositionMs: Long
+        ) {
+            cancelTransitionNow()
+            idlePlayer.stop()
+            activePlayer.setMediaItems(mediaItems, startIndex, startPositionMs)
+        }
+
+        override fun addMediaItem(mediaItem: MediaItem) {
+            activePlayer.addMediaItem(mediaItem)
+        }
+
+        override fun addMediaItem(index: Int, mediaItem: MediaItem) {
+            activePlayer.addMediaItem(index, mediaItem)
+        }
+
+        override fun addMediaItems(mediaItems: MutableList<MediaItem>) {
+            activePlayer.addMediaItems(mediaItems)
+        }
+
+        override fun addMediaItems(index: Int, mediaItems: MutableList<MediaItem>) {
+            activePlayer.addMediaItems(index, mediaItems)
+        }
+
+        override fun removeMediaItem(index: Int) {
+            activePlayer.removeMediaItem(index)
+        }
+
+        override fun removeMediaItems(fromIndex: Int, toIndex: Int) {
+            activePlayer.removeMediaItems(fromIndex, toIndex)
+        }
+
+        override fun moveMediaItem(currentIndex: Int, newIndex: Int) {
+            activePlayer.moveMediaItem(currentIndex, newIndex)
+        }
+
+        override fun moveMediaItems(fromIndex: Int, toIndex: Int, newIndex: Int) {
+            activePlayer.moveMediaItems(fromIndex, toIndex, newIndex)
+        }
+
+        override fun clearMediaItems() {
+            cancelTransitionNow()
+            idlePlayer.stop()
+            activePlayer.clearMediaItems()
+        }
+
+        override fun seekToDefaultPosition() {
+            cancelTransitionNow()
+            activePlayer.seekToDefaultPosition()
+        }
+
+        override fun seekToDefaultPosition(mediaItemIndex: Int) {
+            cancelTransitionNow()
+            activePlayer.seekToDefaultPosition(mediaItemIndex)
+        }
+
         override fun setPlayWhenReady(playWhenReady: Boolean) {
             activePlayer.playWhenReady = playWhenReady
         }
 
         override fun getPlayWhenReady(): Boolean = activePlayer.playWhenReady
+
+        override fun getPlaybackState(): Int = activePlayer.playbackState
+
+        override fun isPlaying(): Boolean = activePlayer.isPlaying
 
         override fun setRepeatMode(repeatMode: Int) {
             activePlayer.repeatMode = repeatMode
@@ -233,23 +286,49 @@ class CrossfadeController(
 
         override fun getCurrentTimeline(): Timeline = activePlayer.currentTimeline
 
+        override fun getCurrentMediaItem(): MediaItem? = activePlayer.currentMediaItem
+
+        override fun isCommandAvailable(command: Int): Boolean =
+            activePlayer.isCommandAvailable(command)
+
+        override fun getAvailableCommands(): Player.Commands = activePlayer.availableCommands
+
         override fun getMediaItemCount(): Int = activePlayer.mediaItemCount
 
         override fun getCurrentMediaItemIndex(): Int = activePlayer.currentMediaItemIndex
 
         override fun getPlaybackSuppressionReason(): Int = activePlayer.playbackSuppressionReason
+
+        override fun getCurrentPosition(): Long = activePlayer.currentPosition
+
+        override fun getDuration(): Long = activePlayer.duration
+
+        override fun getBufferedPosition(): Long = activePlayer.bufferedPosition
+
+        override fun getTotalBufferedDuration(): Long = activePlayer.totalBufferedDuration
+
+        override fun getContentPosition(): Long = activePlayer.contentPosition
+
+        override fun getCurrentPeriodIndex(): Int = activePlayer.currentPeriodIndex
+
+        override fun hasNextMediaItem(): Boolean = activePlayer.hasNextMediaItem()
+
+        override fun hasPreviousMediaItem(): Boolean = activePlayer.hasPreviousMediaItem()
+
+        override fun isLoading(): Boolean = activePlayer.isLoading
+
+        override fun getShuffleModeEnabled(): Boolean = activePlayer.shuffleModeEnabled
+
+        override fun setShuffleModeEnabled(shuffleModeEnabled: Boolean) {
+            activePlayer.shuffleModeEnabled = shuffleModeEnabled
+        }
     }
 
-    // FIX: the fade was driven by an Android animator, which follows screen vsync and
-    // the system "animator duration scale". With the screen off, or battery saver on,
-    // it stalls or finishes instantly, so songs switched with no blend at all.
-    // A Handler ticker based on elapsedRealtime depends on neither.
     private var fadeTicker: Runnable? = null
 
     private fun cancelFadeTicker() {
         fadeTicker?.let { mainHandler.removeCallbacks(it) }
         fadeTicker = null
-        // Always leave both decks with a flat (unfiltered) signal.
         TransitionFilters.setCutoff(playerA, 0f)
         TransitionFilters.setCutoff(playerB, 0f)
     }
@@ -257,165 +336,6 @@ class CrossfadeController(
     private fun smoothStep(edge0: Double, edge1: Double, x: Double): Double {
         val t = ((x - edge0) / (edge1 - edge0)).coerceIn(0.0, 1.0)
         return t * t * (3.0 - 2.0 * t)
-    }
-
-    private fun startFade(
-        generation: Long,
-        fadeMs: Long,
-        curve: (Double) -> Double,
-        nextTrack: Track,
-        incPlayer: ExoPlayer,
-        outPlayer: ExoPlayer,
-        planRate: Float
-    ) {
-        cancelFadeTicker()
-        val startedAt = SystemClock.elapsedRealtime()
-        // If we had to wait for the incoming deck, never let the fade run past the
-        // end of the outgoing song (that was the audible "pop" / hard cut).
-        val outDuration = outPlayer.duration
-        val outRemaining = if (outDuration != C.TIME_UNSET && outDuration > 0L) {
-            outDuration - outPlayer.currentPosition
-        } else {
-            Long.MAX_VALUE
-        }
-        val effectiveFadeMs = if (outRemaining == Long.MAX_VALUE) {
-            fadeMs
-        } else {
-            minOf(fadeMs, (outRemaining - 300L).coerceAtLeast(800L))
-        }
-        val ticker = object : Runnable {
-            override fun run() {
-                if (generation != transitionGeneration || fadeTicker !== this) return
-                val t = ((SystemClock.elapsedRealtime() - startedAt).toDouble() / effectiveFadeMs.toDouble())
-                    .coerceIn(0.0, 1.0)
-                val u = curve(t)
-                outPlayer.volume = cos(u * PI / 2.0).toFloat()
-                incPlayer.volume = sin(u * PI / 2.0).toFloat()
-
-                // DJ "bass swap": Logarithmic 24 dB/oct HPF sweep.
-                // Outgoing track HPF rises from 20 Hz to 320 Hz (stripping its bass).
-                // Incoming track HPF falls from 320 Hz to 20 Hz (restoring its bass).
-                val swap = smoothStep(0.40, 0.60, t)
-                val hpfOut = (20.0 * Math.pow(16.0, swap)).toFloat()
-                val hpfIn = (320.0 / Math.pow(16.0, swap)).toFloat()
-                TransitionFilters.setCutoff(outPlayer, hpfOut)
-                TransitionFilters.setCutoff(incPlayer, hpfIn)
-                if (!hasHandedOff && t >= handoffFraction.toDouble()) {
-                    handoffTransition(generation, nextTrack, incPlayer, outPlayer)
-                }
-                if (t >= 1.0) {
-                    fadeTicker = null
-                    finishTransition(generation, nextTrack, incPlayer, outPlayer, planRate)
-                } else {
-                    mainHandler.postDelayed(this, FADE_TICK_MS)
-                }
-            }
-        }
-        fadeTicker = ticker
-        mainHandler.post(ticker)
-    }
-
-    private var transitionListener: Player.Listener? = null
-    private var outgoingTransitionListener: Player.Listener? = null
-    private var transitionOutgoing: ExoPlayer? = null
-    private var transitionIncoming: ExoPlayer? = null
-    // Runnable used to force the fade to begin if the incoming deck doesn't
-    // become play-ready within a short timeout (audio focus suppression or
-    // other transient conditions can prevent playWhenReady from being true).
-    private var fallbackFadeStartRunnable: Runnable? = null
-    private var hasHandedOff = false
-    private var transitionGeneration = 0L
-    var isTransitioning: Boolean = false
-        private set
-
-    private val mainHandler = Handler(Looper.getMainLooper())
-
-    private fun bridgeListener(deck: Player) = object : Player.Listener {
-        private fun active(block: Player.Listener.() -> Unit) {
-            if (deck === activePlayer) listeners.forEach { it.block() }
-        }
-
-        override fun onEvents(player: Player, events: Player.Events) {
-            if (deck === activePlayer && player === deck) {
-                listeners.forEach { it.onEvents(forwardingPlayer, events) }
-            }
-        }
-
-        override fun onIsPlayingChanged(isPlaying: Boolean) {
-            if (deck === activePlayer) {
-                listeners.forEach { it.onIsPlayingChanged(isPlaying) }
-            }
-        }
-
-        override fun onPlaybackStateChanged(playbackState: Int) {
-            if (deck === activePlayer) {
-                listeners.forEach { it.onPlaybackStateChanged(playbackState) }
-            }
-        }
-
-        override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
-            if (deck === activePlayer) {
-                listeners.forEach { it.onMediaItemTransition(mediaItem, reason) }
-            }
-        }
-
-        override fun onMediaMetadataChanged(mediaMetadata: MediaMetadata) {
-            if (deck === activePlayer) {
-                listeners.forEach { it.onMediaMetadataChanged(mediaMetadata) }
-            }
-        }
-
-        override fun onPositionDiscontinuity(
-            oldPosition: Player.PositionInfo,
-            newPosition: Player.PositionInfo,
-            reason: Int
-        ) {
-            if (deck === activePlayer) {
-                listeners.forEach { it.onPositionDiscontinuity(oldPosition, newPosition, reason) }
-            }
-        }
-
-        override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) =
-            active { onPlayWhenReadyChanged(playWhenReady, reason) }
-        override fun onPlaybackSuppressionReasonChanged(reason: Int) =
-            active { onPlaybackSuppressionReasonChanged(reason) }
-        override fun onTimelineChanged(timeline: Timeline, reason: Int) =
-            active { onTimelineChanged(timeline, reason) }
-        override fun onAvailableCommandsChanged(commands: Player.Commands) =
-            active { onAvailableCommandsChanged(commands) }
-        override fun onRepeatModeChanged(repeatMode: Int) =
-            active { onRepeatModeChanged(repeatMode) }
-        override fun onShuffleModeEnabledChanged(enabled: Boolean) =
-            active { onShuffleModeEnabledChanged(enabled) }
-        override fun onPlayerError(error: PlaybackException) =
-            active { onPlayerError(error) }
-        override fun onPlayerErrorChanged(error: PlaybackException?) =
-            active { onPlayerErrorChanged(error) }
-        override fun onPlaybackParametersChanged(params: PlaybackParameters) =
-            active { onPlaybackParametersChanged(params) }
-    }
-
-    init {
-        playerA.addListener(bridgeListener(playerA))
-        playerB.addListener(bridgeListener(playerB))
-    }
-
-    fun notifyDeckSwapped() {
-        val p = activePlayer
-        val item = p.currentMediaItem
-        val metadata = item?.mediaMetadata
-        listeners.forEach { listener ->
-            listener.onMediaItemTransition(item, Player.MEDIA_ITEM_TRANSITION_REASON_AUTO)
-            if (metadata != null) {
-                listener.onMediaMetadataChanged(metadata)
-            }
-            listener.onIsPlayingChanged(p.isPlaying)
-            listener.onPlaybackStateChanged(p.playbackState)
-            listener.onPlayWhenReadyChanged(p.playWhenReady, Player.PLAY_WHEN_READY_CHANGE_REASON_REMOTE)
-            listener.onPlaybackSuppressionReasonChanged(p.playbackSuppressionReason)
-            listener.onTimelineChanged(p.currentTimeline, Player.TIMELINE_CHANGE_REASON_PLAYLIST_CHANGED)
-            listener.onAvailableCommandsChanged(p.availableCommands)
-        }
     }
 
     fun activatePreparedTrack(track: Track): Boolean {
@@ -434,7 +354,10 @@ class CrossfadeController(
                     activePlayer = incoming
                     idlePlayer = outgoing
                     incoming.volume = 1f
-                    incoming.playbackParameters = PlaybackParameters(1f, 1f)
+                    incoming.playbackParameters = PlaybackParameters(
+                        targetSpeedProvider().coerceIn(0.5f, 2.0f),
+                        targetPitchProvider().coerceIn(0.5f, 2.0f)
+                    )
                     incoming.seekTo(0L)
                     incoming.play()
                     onTrackSwapped(track)
@@ -446,8 +369,21 @@ class CrossfadeController(
             }
         }
         if (Looper.myLooper() == Looper.getMainLooper()) return activate()
-        mainHandler.post { activate() }
-        return true
+        val result = AtomicBoolean(false)
+        val timedOut = AtomicBoolean(false)
+        val latch = CountDownLatch(1)
+        mainHandler.post {
+            if (!timedOut.get()) {
+                result.set(activate())
+            }
+            latch.countDown()
+        }
+        val completed = runCatching { latch.await(250L, TimeUnit.MILLISECONDS) }.getOrDefault(false)
+        if (!completed) {
+            timedOut.set(true)
+            return false
+        }
+        return result.get()
     }
 
     fun cancelTransition() {
@@ -458,30 +394,23 @@ class CrossfadeController(
         nextMediaItem: MediaItem,
         plan: TransitionPlan,
         fadeCurve: FadeCurve = FadeCurve.EASE_IN_OUT,
-        cueMs: Long = (plan.incomingCueTime * 1000.0).toLong().coerceAtLeast(0L)
+        startCueMs: Long = 0L,
     ) {
-        mainHandler.post {
-            if (isTransitioning) return@post
-            val incoming = idlePlayer
-            if (incoming.currentMediaItem?.mediaId == nextMediaItem.mediaId &&
-                incoming.playbackState != Player.STATE_IDLE &&
-                incoming.playbackState != Player.STATE_ENDED
+        runOnMain {
+            val incPlayer = idlePlayer
+            if (incPlayer.currentMediaItem?.mediaId == nextMediaItem.mediaId &&
+                incPlayer.playbackState == Player.STATE_READY
             ) {
-                return@post
+                return@runOnMain
             }
-
-            try {
-                incoming.volume = 0f
-                incoming.playbackParameters = PlaybackParameters(
-                    plan.incomingPlaybackRate.toFloat().coerceIn(0.92f, 1.08f),
-                    1.0f
-                )
-                incoming.setMediaItem(nextMediaItem, cueMs)
-                incoming.seekTo(cueMs)
-                incoming.prepare()
-            } catch (error: RuntimeException) {
-                Log.w(TAG, "Could not prebuffer incoming deck for '${nextMediaItem.mediaId}'", error)
-            }
+            incPlayer.volume = 0f
+            incPlayer.playbackParameters = PlaybackParameters(
+                plan.incomingPlaybackRate.toFloat().coerceIn(0.92f, 1.08f),
+                1.0f
+            )
+            incPlayer.setMediaItem(nextMediaItem, startCueMs)
+            incPlayer.seekTo(startCueMs)
+            incPlayer.prepare()
         }
     }
 
@@ -491,7 +420,7 @@ class CrossfadeController(
         plan: TransitionPlan,
         trackDurationMs: Long,
         fadeCurve: FadeCurve = FadeCurve.EASE_IN_OUT,
-        cueMs: Long = (plan.incomingCueTime * 1000.0).toLong().coerceAtLeast(0L)
+        startCueMs: Long = 0L
     ) {
         mainHandler.post {
             cancelTransitionNow()
@@ -527,7 +456,6 @@ class CrossfadeController(
                 val curve: (Double) -> Double =
                     if (fadeCurve == FadeCurve.EASE_IN_OUT) ::easeInOut else { t: Double -> t }
                 startFade(generation, fadeMs, curve, nextTrack, incPlayer, outPlayer, planRate)
-                // Cancel any fallback runner since the fade has begun.
                 fallbackFadeStartRunnable?.let { r ->
                     mainHandler.removeCallbacks(r)
                     fallbackFadeStartRunnable = null
@@ -579,17 +507,14 @@ class CrossfadeController(
                         incPlayer.playbackState != Player.STATE_IDLE &&
                         incPlayer.playbackState != Player.STATE_ENDED
                 if (!incomingAlreadyPrepared) {
-                    incPlayer.setMediaItem(nextMediaItem, cueMs)
+                    incPlayer.setMediaItem(nextMediaItem, startCueMs)
                     incPlayer.prepare()
+                } else {
+                    incPlayer.seekTo(startCueMs)
                 }
-                incPlayer.seekTo(cueMs)
                 incPlayer.play()
                 beginFadeWhenReady()
 
-                // If the incoming deck doesn't become play-ready in a short
-                // window (e.g. playWhenReady suppressed by audio focus), force
-                // a fade start after a timeout so the controller doesn't get
-                // stuck in a transitioning state with no animator.
                 val fallback = object : Runnable {
                     private var waitedMs = 0L
                     override fun run() {
@@ -597,10 +522,6 @@ class CrossfadeController(
                         if (fadeTicker != null) return
                         if (!isTransitioning) return
 
-                        // FIX: previously the fade was forced after ~0.8 s even if the next
-                        // song was still buffering, so it faded "in" silence and then cut.
-                        // Keep the current song playing and wait (up to 10 s) while it
-                        // still has time left; the fade is shortened to fit afterwards.
                         val outDuration = outPlayer.duration
                         val outRemainingMs = if (outDuration != C.TIME_UNSET && outDuration > 0L) {
                             outDuration - outPlayer.currentPosition
@@ -630,6 +551,55 @@ class CrossfadeController(
         }
     }
 
+    private fun startFade(
+        generation: Long,
+        fadeMs: Long,
+        curve: (Double) -> Double,
+        nextTrack: Track,
+        incPlayer: ExoPlayer,
+        outPlayer: ExoPlayer,
+        planRate: Float
+    ) {
+        cancelFadeTicker()
+        val startedAt = SystemClock.elapsedRealtime()
+        val outDuration = outPlayer.duration
+        val outRemaining = if (outDuration != C.TIME_UNSET && outDuration > 0L) {
+            outDuration - outPlayer.currentPosition
+        } else {
+            Long.MAX_VALUE
+        }
+        val effectiveFadeMs = if (outRemaining == Long.MAX_VALUE) {
+            fadeMs
+        } else {
+            minOf(fadeMs, (outRemaining - 300L).coerceAtLeast(800L))
+        }
+        val ticker = object : Runnable {
+            override fun run() {
+                if (generation != transitionGeneration || fadeTicker !== this) return
+                val t = ((SystemClock.elapsedRealtime() - startedAt).toDouble() / effectiveFadeMs.toDouble())
+                    .coerceIn(0.0, 1.0)
+                val u = curve(t)
+                outPlayer.volume = cos(u * PI / 2.0).toFloat()
+                incPlayer.volume = sin(u * PI / 2.0).toFloat()
+
+                val swap = smoothStep(0.40, 0.60, t).toFloat()
+                TransitionFilters.setCutoff(outPlayer, 20f + 300f * swap)
+                TransitionFilters.setCutoff(incPlayer, 320f - 300f * swap)
+                if (!hasHandedOff && t >= handoffFraction.toDouble()) {
+                    handoffTransition(generation, nextTrack, incPlayer, outPlayer)
+                }
+                if (t >= 1.0) {
+                    fadeTicker = null
+                    finishTransition(generation, nextTrack, incPlayer, outPlayer, planRate)
+                } else {
+                    mainHandler.postDelayed(this, FADE_TICK_MS)
+                }
+            }
+        }
+        fadeTicker = ticker
+        mainHandler.post(ticker)
+    }
+
     private fun finishTransition(
         generation: Long,
         nextTrack: Track,
@@ -654,9 +624,9 @@ class CrossfadeController(
         outgoingPlayer.stop()
         outgoingPlayer.volume = 1f
 
-        // Smoothly release any beat‑match tempo retune back to the track's
-        // natural rate so the mix lands without a sudden audible pitch jump.
-        smoothRetuneTo(incomingPlayer, planRate, target = 1f)
+        val targetSpeed = targetSpeedProvider().coerceIn(0.5f, 2.0f)
+        val targetPitch = targetPitchProvider().coerceIn(0.5f, 2.0f)
+        smoothRetuneTo(incomingPlayer, planRate, target = targetSpeed, targetPitch = targetPitch)
 
         isTransitioning = false
         transitionOutgoing = null
@@ -681,7 +651,7 @@ class CrossfadeController(
         onTrackSwapped(nextTrack)
         val newPosition = positionInfo(incomingPlayer)
         notifyDeckSwapped()
-        listeners.forEach {
+        forwardingListeners.forEach {
             it.onPositionDiscontinuity(
                 oldPosition,
                 newPosition,
@@ -705,13 +675,8 @@ class CrossfadeController(
         )
     }
 
-    private var retuneRunnable: Runnable? = null
-
     private fun cancelTransitionNow() {
         transitionGeneration++
-        retuneRunnable?.let { mainHandler.removeCallbacks(it) }
-        retuneRunnable = null
-        // Remove any scheduled fallback fade starter to avoid orphaned runnables
         fallbackFadeStartRunnable?.let { r -> mainHandler.removeCallbacks(r) }
         fallbackFadeStartRunnable = null
         transitionIncoming?.let { incoming ->
@@ -726,15 +691,19 @@ class CrossfadeController(
         if (isTransitioning) {
             val outgoing = transitionOutgoing
             val incoming = transitionIncoming
+            val restoreParams = PlaybackParameters(
+                targetSpeedProvider().coerceIn(0.5f, 2.0f),
+                targetPitchProvider().coerceIn(0.5f, 2.0f)
+            )
             if (hasHandedOff) {
                 outgoing?.stop()
                 incoming?.volume = 1f
-                incoming?.playbackParameters = PlaybackParameters(1f, 1f)
+                incoming?.playbackParameters = restoreParams
             } else {
                 incoming?.stop()
-                incoming?.playbackParameters = PlaybackParameters(1f, 1f)
+                incoming?.playbackParameters = restoreParams
                 incoming?.volume = 1f
-                outgoing?.playbackParameters = PlaybackParameters(1f, 1f)
+                outgoing?.playbackParameters = restoreParams
             }
             outgoing?.volume = 1f
             isTransitioning = false
@@ -744,37 +713,34 @@ class CrossfadeController(
         hasHandedOff = false
     }
 
-    /**
-     * Ramp the player's playback speed from [fromRate] to [target] over a short
-     * window so the post‑crossfade tempo release doesn't sound like a pitch tap.
-     */
     private fun smoothRetuneTo(
         player: ExoPlayer,
         fromRate: Float,
         target: Float,
+        targetPitch: Float = 1f,
         durationMs: Long = 300L
     ) {
         retuneRunnable?.let { mainHandler.removeCallbacks(it) }
         retuneRunnable = null
 
         if (abs(fromRate - target) < 1e-4) {
-            player.playbackParameters = PlaybackParameters(target, 1f)
+            player.playbackParameters = PlaybackParameters(target, targetPitch)
             return
         }
         val expectedGeneration = transitionGeneration
-        val start = SystemClock.uptimeMillis()
+        val start = SystemClock.elapsedRealtime()
         val runnable = object : Runnable {
             override fun run() {
                 if (expectedGeneration != transitionGeneration || retuneRunnable !== this) return
-                val elapsed = SystemClock.uptimeMillis() - start
+                val elapsed = SystemClock.elapsedRealtime() - start
                 val t = (elapsed.toDouble() / durationMs.toDouble()).coerceIn(0.0, 1.0)
                 val rate = fromRate + (target - fromRate) * easeInOut(t)
-                player.playbackParameters = PlaybackParameters(rate.toFloat(), 1f)
+                player.playbackParameters = PlaybackParameters(rate.toFloat(), targetPitch)
                 if (t < 1.0) {
                     mainHandler.postDelayed(this, 16L)
                 } else {
                     retuneRunnable = null
-                    player.playbackParameters = PlaybackParameters(target, 1f)
+                    player.playbackParameters = PlaybackParameters(target, targetPitch)
                 }
             }
         }
@@ -782,11 +748,24 @@ class CrossfadeController(
         mainHandler.post(runnable)
     }
 
-    private fun runOnMain(action: () -> Unit) {
+    private fun easeInOut(t: Double): Double =
+        if (t < 0.5) 2.0 * t * t else -1.0 + (4.0 - 2.0 * t) * t
+
+    private fun notifyDeckSwapped() {
+        val oldItem = idlePlayer.currentMediaItem
+        val newItem = activePlayer.currentMediaItem
+
+        val reason = Player.MEDIA_ITEM_TRANSITION_REASON_AUTO
+        forwardingListeners.forEach { listener ->
+            listener.onMediaItemTransition(newItem, reason)
+        }
+    }
+
+    private fun runOnMain(block: () -> Unit) {
         if (Looper.myLooper() == Looper.getMainLooper()) {
-            action()
+            block()
         } else {
-            mainHandler.post(action)
+            mainHandler.post(block)
         }
     }
 }

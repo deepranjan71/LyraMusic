@@ -13,9 +13,12 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import com.deep.musicplayer.Album
+import com.deep.musicplayer.LikedSongsManager
+import com.deep.musicplayer.LyraHttpClient
 import com.deep.musicplayer.PlaylistManager
 import com.deep.musicplayer.SpotifyRepository
 import com.deep.musicplayer.Track
+import com.deep.musicplayer.ui.auth.clearSpotifyWebSession
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -58,6 +61,7 @@ object SpotifySync {
 
         if (!running.compareAndSet(false, true)) {
             Log.d(TAG, "Spotify sync is already running, ignoring duplicate request.")
+            scope.launch(Dispatchers.Main) { onComplete?.invoke(0) }
             return
         }
 
@@ -84,10 +88,19 @@ object SpotifyAuthManager {
     private const val KEY_RATE_LIMITED_UNTIL = "spotify_rate_limited_until"
     private const val KEY_LIKED_HASH = "spotify_liked_tracks_hash"
     private const val KEY_HOME_HASH = "spotify_home_hash"
+    private const val KEY_CANVAS_HASH = "spotify_canvas_hash"
+    internal const val HASH_CANVAS = "575138ab27cd5c1b3e54da54d0a7cc8d85485402de26340c2145f0f6bb5e7a9f"
+    private const val CANVAS_HASH_REFRESH_COOLDOWN_MS = 10 * 60 * 1000L
+    private val SHA256_HEX_REGEX = Regex("^[a-fA-F0-9]{64}$")
 
     @Volatile private var likedTracksHash: String = HASH_FETCH_LIBRARY_TRACKS
     @Volatile internal var homeHash: String = "eb3fba2d388cf4fc4d69681757a58584d9538a3b515ea742e9cc9465807340be"
         private set
+
+    @Volatile internal var canvasHash: String = HASH_CANVAS
+        private set
+
+    @Volatile private var lastCanvasHashRefreshMs: Long = 0L
 
     internal const val USER_AGENT =
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36"
@@ -100,9 +113,10 @@ object SpotifyAuthManager {
     internal const val HASH_FETCH_LIBRARY_TRACKS = "131a15889485360271128489803f78979f9a7813767710a00a08415210b3c1b3"
     internal const val HASH_FETCH_PLAYLIST = "19ff1327c29e99c208c86d7a9d8f1929cfdf3d3202a0ff4253c821f1901aa94d"
 
-    internal val sharedClient: OkHttpClient = OkHttpClient.Builder()
+    internal val sharedClient: OkHttpClient = LyraHttpClient.base.newBuilder()
         .connectTimeout(12, TimeUnit.SECONDS)
         .readTimeout(15, TimeUnit.SECONDS)
+        .callTimeout(20, TimeUnit.SECONDS)
         .build()
 
     @Volatile private var appContext: Context? = null
@@ -130,8 +144,8 @@ object SpotifyAuthManager {
     var lastSyncError by mutableStateOf<String?>(null)
         private set
 
-    private var accessToken: String? = null
-    private var tokenExpiryTime: Long = 0L
+    @Volatile private var accessToken: String? = null
+    @Volatile private var tokenExpiryTime: Long = 0L
 
     fun init(context: Context) {
         appContext = context.applicationContext
@@ -145,6 +159,7 @@ object SpotifyAuthManager {
         rateLimitedUntil = prefs.getLong(KEY_RATE_LIMITED_UNTIL, 0L)
         likedTracksHash = prefs.getString(KEY_LIKED_HASH, HASH_FETCH_LIBRARY_TRACKS) ?: HASH_FETCH_LIBRARY_TRACKS
         homeHash = prefs.getString(KEY_HOME_HASH, homeHash) ?: homeHash
+        canvasHash = prefs.getString(KEY_CANVAS_HASH, HASH_CANVAS) ?: HASH_CANVAS
         isLoggedIn = !spDcCookie.isNullOrBlank() || (!accessToken.isNullOrBlank() && System.currentTimeMillis() < tokenExpiryTime)
     }
 
@@ -166,7 +181,8 @@ object SpotifyAuthManager {
         token: String?,
         name: String?,
         avatar: String?,
-        expiresInSeconds: Long = 3600L
+        expiresInSeconds: Long = 3600L,
+        exactExpiryMs: Long? = null
     ) {
         appContext = context.applicationContext
         rawCookies = cookies
@@ -174,10 +190,12 @@ object SpotifyAuthManager {
         spDcCookie = extractedSpDc
         if (!token.isNullOrBlank()) {
             accessToken = token
-            tokenExpiryTime = System.currentTimeMillis() + (expiresInSeconds * 1000L)
+            tokenExpiryTime = exactExpiryMs?.takeIf { it > System.currentTimeMillis() }
+                ?: (System.currentTimeMillis() + (expiresInSeconds * 1000L))
         }
         userName = name
         userAvatar = avatar
+        rateLimitedUntil = 0L
         isLoggedIn = true
 
         context.applicationContext.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
@@ -188,7 +206,18 @@ object SpotifyAuthManager {
             .putLong(KEY_EXPIRY_TIME, tokenExpiryTime)
             .putString(KEY_USER_NAME, userName)
             .putString(KEY_USER_AVATAR, userAvatar)
+            .remove(KEY_RATE_LIMITED_UNTIL)
             .apply()
+    }
+
+    internal fun invalidateAccessToken() {
+        accessToken = null
+        tokenExpiryTime = 0L
+        appContext?.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+            ?.edit()
+            ?.remove(KEY_ACCESS_TOKEN)
+            ?.remove(KEY_EXPIRY_TIME)
+            ?.apply()
     }
 
     fun logout(context: Context) {
@@ -203,6 +232,15 @@ object SpotifyAuthManager {
         clientToken = null
         clientTokenExpiry = 0L
         rateLimitedUntil = 0L
+        lastSyncError = null
+        lastCapturedHomeJson = null
+        canvasHash = HASH_CANVAS
+        lastCanvasHashRefreshMs = 0L
+        SpotifyCanvasVault.clearVault()
+        SpotifyCanvasProvider.clearCache()
+        SpotifyTrackMatcher.clearCache()
+        SpotifyRepository.clearCache()
+        runCatching { clearSpotifyWebSession() }
 
         context.applicationContext.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
             .edit().clear().apply()
@@ -220,10 +258,51 @@ object SpotifyAuthManager {
                 accessToken = h.first
                 tokenExpiryTime = h.second
                 clientId = h.third
-                saveSession(ctx, rawCookies ?: "sp_dc=$dc", accessToken, userName, userAvatar)
+                withContext(Dispatchers.Main) {
+                    saveSession(ctx, rawCookies ?: "sp_dc=$dc", accessToken, userName, userAvatar, exactExpiryMs = h.second)
+                }
                 return@withContext true
             }
             false
+        }
+    }
+
+    internal suspend fun refreshCanvasHash(spotifyTrackId: String? = null): Boolean = withContext(Dispatchers.IO) {
+        val now = System.currentTimeMillis()
+        if (now - lastCanvasHashRefreshMs < CANVAS_HASH_REFRESH_COOLDOWN_MS) {
+            return@withContext false
+        }
+
+        val dc = spDcCookie?.trim()?.removePrefix("sp_dc=")?.substringBefore(";")?.trim()
+            ?: extractSpDc(rawCookies)
+        val ctx = appContext ?: return@withContext false
+        if (dc.isNullOrBlank()) return@withContext false
+
+        val previousHash = canvasHash
+        val targetUrl = if (!spotifyTrackId.isNullOrBlank()) {
+            "https://open.spotify.com/track/$spotifyTrackId"
+        } else {
+            "https://open.spotify.com/"
+        }
+
+        harvestMutex.withLock {
+            if (System.currentTimeMillis() - lastCanvasHashRefreshMs < CANVAS_HASH_REFRESH_COOLDOWN_MS) {
+                return@withLock canvasHash != previousHash
+            }
+            lastCanvasHashRefreshMs = System.currentTimeMillis()
+
+            val h = withContext(Dispatchers.Main) {
+                harvest(ctx = ctx, dc = dc, targetUrl = targetUrl, waitForCanvas = true)
+            }
+            if (h != null) {
+                accessToken = h.first
+                tokenExpiryTime = h.second
+                clientId = h.third
+                withContext(Dispatchers.Main) {
+                    saveSession(ctx, rawCookies ?: "sp_dc=$dc", accessToken, userName, userAvatar, exactExpiryMs = h.second)
+                }
+            }
+            canvasHash != previousHash
         }
     }
 
@@ -318,7 +397,11 @@ object SpotifyAuthManager {
                 fetchUserProfile(tok)?.let { (name, avatar) ->
                     if (name != null) userName = name
                     if (avatar != null) userAvatar = avatar
-                    appContext?.let { saveSession(it, rawCookies ?: "", accessToken, userName, userAvatar) }
+                    appContext?.let { ctx ->
+                        withContext(Dispatchers.Main) {
+                            saveSession(ctx, rawCookies ?: "", accessToken, userName, userAvatar)
+                        }
+                    }
                 }
             }
             return@withContext accessToken
@@ -338,11 +421,19 @@ object SpotifyAuthManager {
                 accessToken = tok
                 tokenExpiryTime = exp
                 clientId = cId
-                fetchUserProfile(tok)?.let { (name, avatar) ->
-                    if (name != null) userName = name
-                    if (avatar != null) userAvatar = avatar
+                val profile = fetchUserProfile(tok)
+                appContext?.let { ctx ->
+                    withContext(Dispatchers.Main) {
+                        saveSession(
+                            ctx,
+                            rawCookies ?: "sp_dc=$dc",
+                            tok,
+                            profile?.first ?: userName,
+                            profile?.second ?: userAvatar,
+                            exactExpiryMs = exp
+                        )
+                    }
                 }
-                appContext?.let { saveSession(it, rawCookies ?: "sp_dc=$dc", accessToken, userName, userAvatar) }
                 return@withLock accessToken
             }
 
@@ -358,11 +449,17 @@ object SpotifyAuthManager {
             accessToken = harvested.first
             tokenExpiryTime = harvested.second
             clientId = harvested.third
-            fetchUserProfile(harvested.first)?.let { (name, avatar) ->
-                if (name != null) userName = name
-                if (avatar != null) userAvatar = avatar
+            val profile = fetchUserProfile(harvested.first)
+            withContext(Dispatchers.Main) {
+                saveSession(
+                    ctx,
+                    rawCookies ?: "sp_dc=$dc",
+                    harvested.first,
+                    profile?.first ?: userName,
+                    profile?.second ?: userAvatar,
+                    exactExpiryMs = harvested.second
+                )
             }
-            saveSession(ctx, rawCookies ?: "sp_dc=$dc", accessToken, userName, userAvatar)
             accessToken
         }
     }
@@ -395,9 +492,17 @@ object SpotifyAuthManager {
         private set
 
     @SuppressLint("SetJavaScriptEnabled")
-    private suspend fun harvest(ctx: Context, dc: String): Triple<String, Long, String?>? {
+    private suspend fun harvest(
+        ctx: Context,
+        dc: String,
+        targetUrl: String = "https://open.spotify.com/",
+        waitForCanvas: Boolean = false,
+        waitForLiked: Boolean = false,
+    ): Triple<String, Long, String?>? {
         val tokenDeferred = CompletableDeferred<Triple<String, Long, String?>?>()
         val homeDeferred = CompletableDeferred<Boolean>()
+        val canvasDeferred = CompletableDeferred<Boolean>()
+        val likedDeferred = CompletableDeferred<Boolean>()
 
         val cm = CookieManager.getInstance().apply {
             setAcceptCookie(true)
@@ -424,16 +529,19 @@ object SpotifyAuthManager {
                             val exp = o.optLong("accessTokenExpirationTimestampMs", 0L)
                                 .takeIf { it > System.currentTimeMillis() }
                                 ?: (System.currentTimeMillis() + 3_600_000L)
-                            tokenDeferred.complete(Triple(t, exp, o.optString("clientId").ifBlank { DEFAULT_CLIENT_ID }))
+                            tokenDeferred.complete(
+                                Triple(t, exp, o.optString("clientId").ifBlank { DEFAULT_CLIENT_ID })
+                            )
                         }
                     }
 
                     @JavascriptInterface
                     fun onHomePayloadCaptured(jsonBody: String?, hash: String?) {
-                        if (!hash.isNullOrBlank() && hash.length == 64) {
-                            homeHash = hash
+                        if (!hash.isNullOrBlank() && SHA256_HEX_REGEX.matches(hash)) {
+                            val clean = hash.lowercase()
+                            homeHash = clean
                             appContext?.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
-                                ?.edit()?.putString(KEY_HOME_HASH, hash)?.apply()
+                                ?.edit()?.putString(KEY_HOME_HASH, clean)?.apply()
                         }
                         if (!jsonBody.isNullOrBlank() && jsonBody.contains("\"home\"")) {
                             lastCapturedHomeJson = jsonBody
@@ -444,10 +552,26 @@ object SpotifyAuthManager {
 
                     @JavascriptInterface
                     fun onLikedHashCaptured(hash: String?) {
-                        if (!hash.isNullOrBlank() && hash.length == 64) {
-                            likedTracksHash = hash
+                        if (!hash.isNullOrBlank() && SHA256_HEX_REGEX.matches(hash)) {
+                            val clean = hash.lowercase()
+                            likedTracksHash = clean
                             appContext?.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
-                                ?.edit()?.putString(KEY_LIKED_HASH, hash)?.apply()
+                                ?.edit()?.putString(KEY_LIKED_HASH, clean)?.apply()
+                            if (!likedDeferred.isCompleted) likedDeferred.complete(true)
+                        }
+                    }
+
+                    @JavascriptInterface
+                    fun onCanvasHashCaptured(hash: String?) {
+                        if (!hash.isNullOrBlank() && SHA256_HEX_REGEX.matches(hash)) {
+                            val clean = hash.lowercase()
+                            if (clean != canvasHash) {
+                                Log.i(TAG, "Captured rotated Spotify Canvas sha256Hash: $clean")
+                            }
+                            canvasHash = clean
+                            appContext?.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+                                ?.edit()?.putString(KEY_CANVAS_HASH, clean)?.apply()
+                            if (!canvasDeferred.isCompleted) canvasDeferred.complete(true)
                         }
                     }
                 }, "SpotifyBridge")
@@ -455,15 +579,20 @@ object SpotifyAuthManager {
                     override fun onPageStarted(v: WebView, u: String?, f: Bitmap?) {
                         v.evaluateJavascript(HOOK, null)
                     }
+
                     override fun onPageFinished(v: WebView, u: String?) {
                         v.evaluateJavascript(HOOK, null)
                     }
                 }
-                loadUrl("https://open.spotify.com/")
+                loadUrl(targetUrl)
             }
 
             val tokenResult = withTimeoutOrNull(15_000L) { tokenDeferred.await() }
-            if (tokenResult != null && !homeDeferred.isCompleted) {
+            if (waitForCanvas && !canvasDeferred.isCompleted) {
+                withTimeoutOrNull(8_000L) { canvasDeferred.await() }
+            } else if (waitForLiked && !likedDeferred.isCompleted) {
+                withTimeoutOrNull(8_000L) { likedDeferred.await() }
+            } else if (tokenResult != null && !homeDeferred.isCompleted) {
                 withTimeoutOrNull(6_000L) { homeDeferred.await() }
             }
             tokenResult
@@ -479,31 +608,93 @@ object SpotifyAuthManager {
     private val HOOK = """
     (function(){
       if (window.__hk) return; window.__hk = true;
-      var repTok = function(b){ try { SpotifyBridge.onTokenPayload(b); } catch(e){} };
-      var repHome = function(b, u){
+
+      var repTok = function(b){
+        try { SpotifyBridge.onTokenPayload(b); } catch(e){}
+      };
+
+      var extractOpAndHash = function(u, reqBody){
+        var op = "", hash = "";
         try {
-          var m = String(u).match(/sha256Hash%22%3A%22([a-f0-9]{64})|sha256Hash":"([a-f0-9]{64})/);
-          SpotifyBridge.onHomePayloadCaptured(b, m ? (m[1] || m[2]) : "");
+          var s = String(u || "");
+          var om = s.match(/[?&]operationName=([^&]+)/);
+          if (om) op = decodeURIComponent(om[1]);
+          var hm = s.match(/sha256Hash(?:%22%3A%22|":")([a-fA-F0-9]{64})/);
+          if (hm) hash = hm[1];
+
+          if ((!op || !hash) && typeof reqBody === "string" && reqBody.indexOf("sha256Hash") !== -1) {
+            try {
+              var j = JSON.parse(reqBody);
+              if (!op && j && j.operationName) op = String(j.operationName);
+              if (!hash && j && j.extensions && j.extensions.persistedQuery && j.extensions.persistedQuery.sha256Hash) {
+                hash = String(j.extensions.persistedQuery.sha256Hash);
+              }
+            } catch(_) {
+              var om2 = reqBody.match(/"operationName"\s*:\s*"([^"]+)"/);
+              var hm2 = reqBody.match(/"sha256Hash"\s*:\s*"([a-fA-F0-9]{64})"/);
+              if (!op && om2) op = om2[1];
+              if (!hash && hm2) hash = hm2[1];
+            }
+          }
+        } catch(e){}
+        return { op: op, hash: hash };
+      };
+
+      var reportHashes = function(u, reqBody){
+        var info = extractOpAndHash(u, reqBody);
+        if (!info.hash) return info;
+        try {
+          if (info.op === "canvas") SpotifyBridge.onCanvasHashCaptured(info.hash);
+          else if (info.op === "fetchLibraryTracks") SpotifyBridge.onLikedHashCaptured(info.hash);
+        } catch(e){}
+        return info;
+      };
+
+      var repHome = function(b, u, reqBody){
+        try {
+          var info = extractOpAndHash(u, reqBody);
+          SpotifyBridge.onHomePayloadCaptured(b, info.hash || "");
         } catch(e){}
       };
-      var isTok = function(u){ var s = String(u); return s.indexOf('/api/token') !== -1 || s.indexOf('get_access_token') !== -1; };
-      var isHome = function(u){ return String(u).indexOf('operationName=home') !== -1; };
+
+      var isTok = function(u){
+        var s = String(u || "");
+        return s.indexOf('/api/token') !== -1 || s.indexOf('get_access_token') !== -1;
+      };
+      var isPathfinder = function(u){
+        return String(u || "").indexOf('/pathfinder/') !== -1;
+      };
 
       var of = window.fetch;
       if (of) window.fetch = function(i, n){
-        var u = (i && i.url) ? i.url : i, r = of.apply(this, arguments);
-        if (isTok(u)) r.then(function(x){ x.clone().text().then(repTok).catch(function(){}); }).catch(function(){});
-        if (isHome(u)) r.then(function(x){ x.clone().text().then(function(b){ repHome(b, u); }).catch(function(){}); }).catch(function(){});
+        var u = (i && i.url) ? i.url : i;
+        var reqBody = (n && typeof n.body === "string") ? n.body : "";
+        var info = isPathfinder(u) ? reportHashes(u, reqBody) : { op: "", hash: "" };
+        var r = of.apply(this, arguments);
+        if (isTok(u)) {
+          r.then(function(x){ x.clone().text().then(repTok).catch(function(){}); }).catch(function(){});
+        }
+        if (info.op === "home" || String(u || "").indexOf('operationName=home') !== -1) {
+          r.then(function(x){ x.clone().text().then(function(b){ repHome(b, u, reqBody); }).catch(function(){}); }).catch(function(){});
+        }
         return r;
       };
+
       var oo = XMLHttpRequest.prototype.open;
-      XMLHttpRequest.prototype.open = function(m, u){ this.__u = u; return oo.apply(this, arguments); };
+      XMLHttpRequest.prototype.open = function(m, u){
+        this.__u = u;
+        return oo.apply(this, arguments);
+      };
       var os = XMLHttpRequest.prototype.send;
-      XMLHttpRequest.prototype.send = function(){
+      XMLHttpRequest.prototype.send = function(body){
         var x = this;
+        var reqBody = (typeof body === "string") ? body : "";
+        var info = isPathfinder(x.__u) ? reportHashes(x.__u, reqBody) : { op: "", hash: "" };
         x.addEventListener('load', function(){
           if (isTok(x.__u)) repTok(x.responseText);
-          if (isHome(x.__u)) repHome(x.responseText, x.__u);
+          if (info.op === "home" || String(x.__u || "").indexOf('operationName=home') !== -1) {
+            repHome(x.responseText, x.__u, reqBody);
+          }
         });
         return os.apply(this, arguments);
       };
@@ -564,8 +755,7 @@ object SpotifyAuthManager {
                             delay(wait * 1000L)
                         }
                         r.code == 401 -> {
-                            accessToken = null
-                            tokenExpiryTime = 0L
+                            invalidateAccessToken()
                             return@withContext null
                         }
                         else -> {
@@ -696,6 +886,14 @@ object SpotifyAuthManager {
             Log.w(TAG, "Failed to fetch Spotify home shelves during sync: ${e.message}")
         }
 
+        runCatching {
+            SpotifyCanvasVault.syncAllLibraryCanvases(
+                context = context,
+                playlists = PlaylistManager.playlists.value,
+                likedTracks = LikedSongsManager.likedTracks.value,
+            )
+        }
+
         totalSynced
     }
 
@@ -709,7 +907,16 @@ object SpotifyAuthManager {
             ?: extractSpDc(rawCookies)
         val ctx = appContext
         if (!dc.isNullOrBlank() && ctx != null) {
-            withContext(Dispatchers.Main) { harvest(ctx, dc) }
+            harvestMutex.withLock {
+                withContext(Dispatchers.Main) {
+                    harvest(
+                        ctx = ctx,
+                        dc = dc,
+                        targetUrl = "https://open.spotify.com/collection/tracks",
+                        waitForLiked = true
+                    )
+                }
+            }
             val freshToken = getValidAccessToken() ?: token
             return@withContext fetchAllLikedTracksPathfinder(freshToken, retried = true)
         }

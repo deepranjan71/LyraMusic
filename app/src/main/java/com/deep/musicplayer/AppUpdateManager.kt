@@ -8,18 +8,20 @@ import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.os.Build
-import android.util.Log
 import android.os.Environment
+import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.content.FileProvider
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.io.FileOutputStream
 import java.security.MessageDigest
+import java.util.Locale
 import java.util.concurrent.TimeUnit
 
 data class AppUpdateInfo(
@@ -32,46 +34,97 @@ data class AppUpdateInfo(
 
 object AppUpdateManager {
     private const val TAG = "AppUpdateManager"
-    private const val GITHUB_RELEASE_URL = "https://api.github.com/repos/deepranjan71/LyraMusic-Releases/releases/latest"
+    private const val RELEASES_API =
+        "https://api.github.com/repos/deepranjan71/LyraMusic-Releases/releases"
+    const val CURRENT_VERSION_NAME = BuildConfig.VERSION_NAME
+    val CURRENT_VERSION_CODE: Int = BuildConfig.VERSION_CODE
 
     private val client = OkHttpClient.Builder()
         .connectTimeout(6, TimeUnit.SECONDS)
         .readTimeout(6, TimeUnit.SECONDS)
         .build()
 
-    suspend fun checkForUpdates(currentVersionCode: Int = 410): AppUpdateInfo = withContext(Dispatchers.IO) {
+    private fun normalizeVersion(raw: String): String =
+        raw.trim()
+            .removePrefix("v")
+            .removePrefix("V")
+            .replace(Regex("(?i)-(debug|beta|alpha|rc).*$"), "")
+            .substringBefore("+")
+            .trim()
+
+    private fun parseVersionParts(raw: String): List<Int> =
+        normalizeVersion(raw)
+            .split(".")
+            .map { part -> part.takeWhile { it.isDigit() }.toIntOrNull() ?: 0 }
+
+    fun isRemoteNewer(
+        remoteTag: String,
+        localVersion: String = CURRENT_VERSION_NAME,
+        remoteVersionCode: Int? = null,
+        localVersionCode: Int = CURRENT_VERSION_CODE
+    ): Boolean {
+        if (remoteVersionCode != null && remoteVersionCode > 0 && localVersionCode > 0) {
+            return remoteVersionCode > localVersionCode
+        }
+        val remote = parseVersionParts(remoteTag)
+        val local = parseVersionParts(localVersion)
+        val maxLen = maxOf(remote.size, local.size)
+        for (i in 0 until maxLen) {
+            val r = remote.getOrElse(i) { 0 }
+            val l = local.getOrElse(i) { 0 }
+            if (r != l) return r > l
+        }
+        return false
+    }
+
+    suspend fun checkForUpdates(
+        currentVersionCode: Int = CURRENT_VERSION_CODE,
+        includePrereleases: Boolean = false
+    ): AppUpdateInfo? = withContext(Dispatchers.IO) {
         try {
             val request = Request.Builder()
-                .url(GITHUB_RELEASE_URL)
+                .url(RELEASES_API)
                 .addHeader("User-Agent", "LyraMusicApp")
                 .build()
 
             val response = client.newCall(request).execute()
             val body = response.body?.string().orEmpty()
             if (body.isNotBlank() && !body.contains("Not Found")) {
-                val json = JSONObject(body)
-                val tagName = json.optString("tag_name", "v4.1.0-beta")
-                val rawNum = tagName.filter { it.isDigit() }.toIntOrNull() ?: 410
-                val latestCode = if (rawNum in 1..99) rawNum * 10 else rawNum
-                val notes = json.optString("body", "New features, UI improvements, and 120 FPS gesture optimizations.")
-                val assets = json.optJSONArray("assets")
-                var apkUrl = json.optString("html_url", "https://github.com/deepranjan71/LyraMusic-Releases/releases")
-                if (assets != null && assets.length() > 0) {
-                    for (i in 0 until assets.length()) {
-                        val assetUrl = assets.getJSONObject(i).optString("browser_download_url")
-                        if (assetUrl.contains(".apk")) {
-                            apkUrl = assetUrl
-                            break
-                        }
-                    }
+                val releases = if (body.trimStart().startsWith("[")) {
+                    JSONArray(body)
+                } else {
+                    JSONArray().put(JSONObject(body))
                 }
 
-                val isAvailable = latestCode > currentVersionCode
-                Log.d(TAG, "GitHub release check: latestCode=$latestCode, currentCode=$currentVersionCode, isAvailable=$isAvailable")
+                val release = pickTargetRelease(releases, includePrereleases) ?: return@withContext null
+                val tagName = release.optString("tag_name", "").trim()
+                val remoteCode = extractVersionCode(release)
+                val notes = release.optString("body", "New features, UI improvements, and stability fixes.")
+                val assets = release.optJSONArray("assets") ?: JSONArray()
+                val apkAsset = findApkAsset(assets)
+                val apkUrl = apkAsset?.optString("browser_download_url").orEmpty()
+                    .ifBlank { release.optString("html_url", "https://github.com/deepranjan71/LyraMusic-Releases/releases") }
+
+                val isUpdateAvailable = isRemoteNewer(
+                    remoteTag = tagName,
+                    localVersion = CURRENT_VERSION_NAME,
+                    remoteVersionCode = remoteCode,
+                    localVersionCode = currentVersionCode
+                )
+
+                Log.d(
+                    TAG,
+                    String.format(
+                        Locale.US,
+                        "local=%s (%d) remote=%s (%s) update=%b",
+                        CURRENT_VERSION_NAME, currentVersionCode, tagName, remoteCode?.toString() ?: "none", isUpdateAvailable
+                    )
+                )
+
                 return@withContext AppUpdateInfo(
-                    isUpdateAvailable = isAvailable,
+                    isUpdateAvailable = isUpdateAvailable,
                     latestVersionName = tagName,
-                    latestVersionCode = latestCode,
+                    latestVersionCode = remoteCode ?: currentVersionCode,
                     releaseNotes = notes,
                     downloadUrl = apkUrl
                 )
@@ -83,11 +136,39 @@ object AppUpdateManager {
         // Default: Up to date (isUpdateAvailable = false)
         AppUpdateInfo(
             isUpdateAvailable = false,
-            latestVersionName = "v4.5.0-beta",
+            latestVersionName = CURRENT_VERSION_NAME,
             latestVersionCode = currentVersionCode,
-            releaseNotes = "You are using the latest version of Lyra Music (v4.5.0-beta).",
+            releaseNotes = "You are using the latest version of Lyra Music ($CURRENT_VERSION_NAME).",
             downloadUrl = "https://github.com/deepranjan71/LyraMusic-Releases/releases"
         )
+    }
+
+    private fun pickTargetRelease(releases: JSONArray, includePrereleases: Boolean): JSONObject? {
+        for (i in 0 until releases.length()) {
+            val rel = releases.optJSONObject(i) ?: continue
+            val isPrerelease = rel.optBoolean("prerelease", false)
+            val isDraft = rel.optBoolean("draft", false)
+            if (isDraft) continue
+            if (!includePrereleases && isPrerelease) continue
+            return rel
+        }
+        return releases.optJSONObject(0)
+    }
+
+    private fun findApkAsset(assets: JSONArray): JSONObject? {
+        for (i in 0 until assets.length()) {
+            val asset = assets.optJSONObject(i) ?: continue
+            val name = asset.optString("name", "").lowercase()
+            val url = asset.optString("browser_download_url", "")
+            if (name.endsWith(".apk") || url.endsWith(".apk")) return asset
+        }
+        return null
+    }
+
+    private fun extractVersionCode(release: JSONObject): Int? {
+        val body = release.optString("body", "")
+        val match = Regex("""(?i)\bversion[_-]?code\s*[:=]\s*(\d+)""").find(body)
+        return match?.groupValues?.getOrNull(1)?.toIntOrNull()?.takeIf { it > 0 }
     }
 
     fun showUpdateNotification(context: Context, info: AppUpdateInfo) {
